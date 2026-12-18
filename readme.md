@@ -10,6 +10,10 @@
 - 顶栏只有群下拉 + 设置按钮；窗口标题栏显示当前群名
 - 深色 / 浅色主题切换（保存在 localStorage）
 - 时间 / 人名 / 头像 / 消息 四列严格对齐，列间距 10px；消息正文垂直居中
+- 消息按天分组：跨天插日期分隔线，同日只显示 `HH:MM`；隔行浅底色
+- 系统消息默认折叠成一行，点击展开；可在设置里完全隐藏
+- 顶栏「筛选消息」输入框按人名/正文过滤，「@我」只看提到自己的消息
+- 消息里的 `http(s)://` 链接和 `\\服务器\共享` 路径可点击，用系统浏览器/资源管理器打开
 - 人名为每人独立颜色，头像为同色系圆角方形（SVG data URI，无文字节点）
 - `@某人` 蓝色，`@我` 绯红
 - 统计行：`消息（N 条）` + 每个被 @ 的人可点击标签，连续点击循环跳转
@@ -79,6 +83,7 @@ C:\toolx\FeishuTauri\
 | `get_avatar {uid}` | 返回真实头像 URL；无权限时返回 null，前端用首字 SVG |
 | `get_config` / `set_send_enabled {enabled}` | 发送开关，持久化到 `%APPDATA%\feishu-tauri\config.json` |
 | `send_message {group,text}` | 默认禁用；开启后先本人身份，失败回退机器人 |
+| `open_link {href}` | 用系统默认程序打开 http(s) 链接或 `\\` 网络路径 |
 
 事件：`feishu-messages`（`{group, chat_name, messages}`，仅在内容变化时推送）、`feishu-error`（`{group, error}`）。
 

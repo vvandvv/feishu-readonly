@@ -452,6 +452,20 @@ fn send_message(state: State<'_, AppState>, group: String, text: String) -> Resu
     send_as(&cid, &text, "bot").map(|_| "bot".into())
 }
 
+#[tauri::command]
+fn open_link(href: String) -> Result<(), String> {
+    let h = href.trim().to_string();
+    if !(h.starts_with("http://") || h.starts_with("https://") || h.starts_with("\\\\")) {
+        return Err("不支持的链接".into());
+    }
+    let mut cmd = Command::new("cmd");
+    cmd.args(["/C", "start", "", &h]);
+    #[cfg(windows)]
+    cmd.creation_flags(NO_WINDOW);
+    cmd.spawn().map_err(|e| format!("打开失败: {e}"))?;
+    Ok(())
+}
+
 fn main() {
     let cfg = load_config();
     let init_geom = cfg.window;
@@ -515,7 +529,8 @@ fn main() {
             get_config,
             set_send_enabled,
             send_message,
-            watch_group
+            watch_group,
+            open_link
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
