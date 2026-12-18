@@ -10,7 +10,7 @@
    --accent:#89B4FA; --green:#A6E3A1; --red:#DC143C; --yellow:#F9E2AF;
    --sys:#7F849C; --me:#F9E2AF; --me-bg:#DC143C14; --flash:#89B4FA26;
    --btn:#313244; --btn-hover:#45475A; --overlay:#000000E8; --seg:#11111B;
-   --zebra:#FFFFFF07; --zebra2:#FFFFFF0C;
+   --zebra2:#FFFFFF0C;
    color-scheme: dark;
  }
  body[data-theme="light"] {
@@ -19,7 +19,7 @@
    --accent:#2E6FE0; --green:#2E7D32; --red:#C2185B; --yellow:#8A6D1F;
    --sys:#7A7F8C; --me:#8A6D1F; --me-bg:#C2185B12; --flash:#2E6FE020;
    --btn:#FFFFFF; --btn-hover:#EDEFF6; --overlay:#0B0D12D9; --seg:#EDEFF6;
-   --zebra:#00000006; --zebra2:#0000000C;
+   --zebra2:#0000000C;
    color-scheme: light;
  }
  * { box-sizing:border-box; }
@@ -120,7 +120,7 @@
  #input:focus { border-color:var(--accent); }
  #send { background:var(--green); color:var(--panel); border:0; font-weight:700; padding:0 18px; }
  #toast { position:fixed; right:14px; bottom:76px; background:var(--btn); color:var(--green);
-   padding:8px 14px; border-radius:8px; font-size:12px; opacity:0;
+   padding:8px 14px; border-radius:8px; font-size:12px; opacity:0; z-index:130;
    transition:opacity .2s; pointer-events:none; }
  #toast.show { opacity:1; }
  #toast.bad { color:var(--red); }
@@ -278,6 +278,8 @@ function tickClock(){
 function switchGroup(g){
   current = g;
   localStorage.setItem('feishu_group', g);
+  lastSig = '';
+  lastPayload = null;
   document.getElementById('list').innerHTML = '';
   document.getElementById('stats').innerHTML = '';
   const meta = document.getElementById('meta');
@@ -384,11 +386,11 @@ let hideSys = localStorage.getItem('feishu_hide_sys') === '1';
 let totalCount = 0;
 
 function linkify(html){
+  const put = (u) => '<span class="lnk" title="打开链接" data-href="' +
+    u.replace(/"/g, '&quot;') + '">' + u + '</span>';
   return html
-    .replace(/(https?:\/\/[^\s<]+)/g, u =>
-      '<span class="lnk" title="打开链接" data-href="' + u + '">' + u + '</span>')
-    .replace(/(\\\\[^\s<]+)/g, u =>
-      '<span class="lnk" title="打开路径" data-href="' + u + '">' + u + '</span>');
+    .replace(/(https?:\/\/[^\s<"]+)/g, put)
+    .replace(/(\\\\[^\s<"]+)/g, put);
 }
 function dayLabel(day){
   const d = new Date(day + 'T00:00:00');
@@ -407,6 +409,7 @@ function rerender(){
 
 function renderData(j){
   if(!j) return;
+  if(j.group && j.group !== current) return;
   const kw = filterKw.trim().toLowerCase();
   const sig = j.messages.map(m => m.id + ':' + m.content).join('|') +
               '|s' + hideSys + '|m' + onlyMe + '|' + kw;

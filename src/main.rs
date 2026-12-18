@@ -235,16 +235,20 @@ fn signature(msgs: &[Msg]) -> String {
     s
 }
 
+/// 取锁：任一线程 panic 导致锁中毒时也能恢复，避免整个程序连锁崩溃
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn poll_snapshot(app: &tauri::AppHandle) -> (String, u64) {
     let st = app.state::<AppState>();
-    let p = st.poll.lock().unwrap();
+    let p = lock(&st.poll);
     (p.group.clone(), p.interval_ms)
 }
 
 fn clear_dirty(app: &tauri::AppHandle) {
     let st = app.state::<AppState>();
-    let mut p = st.poll.lock().unwrap();
-    p.dirty = false;
+    lock(&st.poll).dirty = false;
 }
 
 /// 分段等待，期间若有「立即刷新」请求则提前返回 true
@@ -254,7 +258,7 @@ fn wait_tick(app: &tauri::AppHandle, ms: u64) -> bool {
         std::thread::sleep(Duration::from_millis(100));
         waited += 100;
         let st = app.state::<AppState>();
-        let p = st.poll.lock().unwrap();
+        let p = lock(&st.poll);
         if p.dirty {
             return true;
         }
@@ -268,7 +272,7 @@ fn spawn_geom_saver(app: tauri::AppHandle) {
         std::thread::sleep(Duration::from_millis(600));
         let pending = {
             let st = app.state::<AppState>();
-            let p = st.pending_geom.lock().unwrap();
+            let p = lock(&st.pending_geom);
             match *p {
                 Some((g, at)) if at.elapsed() >= Duration::from_millis(800) => Some(g),
                 _ => None,
@@ -277,7 +281,7 @@ fn spawn_geom_saver(app: tauri::AppHandle) {
         if let Some(g) = pending {
             {
                 let st = app.state::<AppState>();
-                *st.pending_geom.lock().unwrap() = None;
+                *lock(&st.pending_geom) = None;
             }
             let mut cfg = load_config();
             cfg.window = Some(g);
@@ -345,7 +349,7 @@ fn spawn_poller(app: tauri::AppHandle) {
 
 #[tauri::command]
 fn watch_group(state: State<'_, AppState>, group: String, interval_ms: u64) {
-    let mut p = state.poll.lock().unwrap();
+    let mut p = lock(&state.poll);
     p.group = group;
     p.interval_ms = interval_ms;
     p.dirty = true;
@@ -417,7 +421,7 @@ fn set_send_enabled(state: State<'_, AppState>, enabled: bool) -> Result<(), Str
     let mut cfg = load_config();
     cfg.send_enabled = enabled;
     save_config(&cfg)?;
-    *state.send_enabled.lock().unwrap() = enabled;
+    *lock(&state.send_enabled) = enabled;
     Ok(())
 }
 
@@ -438,7 +442,7 @@ fn send_as(cid: &str, text: &str, identity: &str) -> Result<(), String> {
 
 #[tauri::command]
 fn send_message(state: State<'_, AppState>, group: String, text: String) -> Result<String, String> {
-    if !*state.send_enabled.lock().unwrap() {
+    if !*lock(&state.send_enabled) {
         return Err("发送功能未启用（需在设置里开启，且企业已批准 im:message.send_as_user）".into());
     }
     let text = text.trim().to_string();
@@ -515,7 +519,7 @@ fn main() {
             }
             let st = window.state::<AppState>();
             if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
-                *st.pending_geom.lock().unwrap() = Some((
+                *lock(&st.pending_geom) = Some((
                     Geom { x: pos.x, y: pos.y, w: size.width, h: size.height },
                     Instant::now(),
                 ));
