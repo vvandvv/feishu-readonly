@@ -1,0 +1,596 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>飞书只读客户端</title>
+<style>
+ :root {
+   --bg:#11111B; --panel:#181825; --panel2:#1E1E2E; --border:#313244; --border2:#45475A;
+   --text:#CDD6F4; --muted:#6C7086; --muted2:#A6ADC8;
+   --accent:#89B4FA; --green:#A6E3A1; --red:#DC143C; --yellow:#F9E2AF;
+   --sys:#7F849C; --me:#F9E2AF; --me-bg:#DC143C14; --flash:#89B4FA26;
+   --btn:#313244; --btn-hover:#45475A; --overlay:#000000E8; --seg:#11111B;
+   color-scheme: dark;
+ }
+ body[data-theme="light"] {
+   --bg:#F4F5F9; --panel:#FFFFFF; --panel2:#FAFAFD; --border:#E3E4EC; --border2:#D2D4E0;
+   --text:#1E2230; --muted:#8A8FA0; --muted2:#5C6172;
+   --accent:#2E6FE0; --green:#2E7D32; --red:#C2185B; --yellow:#8A6D1F;
+   --sys:#7A7F8C; --me:#8A6D1F; --me-bg:#C2185B12; --flash:#2E6FE020;
+   --btn:#FFFFFF; --btn-hover:#EDEFF6; --overlay:#0B0D12D9; --seg:#EDEFF6;
+   color-scheme: light;
+ }
+ * { box-sizing:border-box; }
+ body { margin:0; background:var(--bg); color:var(--text);
+        font-family:"Microsoft YaHei UI","Noto Sans SC",sans-serif; }
+ header { position:sticky; top:0; display:flex; flex-direction:column; gap:6px;
+          padding:10px 14px; background:var(--panel); border-bottom:1px solid var(--border); z-index:9; }
+ .top { display:flex; align-items:center; gap:8px; }
+ #sel { flex:1; min-width:0; }
+ .sub { color:var(--muted); font-size:12px; }
+ #stats { color:var(--muted2); font-size:12px; display:flex; flex-wrap:wrap;
+          align-items:center; gap:4px 8px; }
+ #stats:empty { display:none; }
+ .stat { color:var(--muted); }
+ .chip { color:var(--accent); cursor:pointer; }
+ .chip:hover { text-decoration:underline; }
+ button { background:var(--btn); color:var(--text); border:1px solid var(--border2); border-radius:8px;
+          padding:6px 12px; font-size:13px; cursor:pointer; }
+ button:hover { background:var(--btn-hover); }
+ button:disabled { opacity:.5; cursor:default; }
+ select { background:var(--btn); color:var(--text); border:1px solid var(--border2); border-radius:8px;
+          padding:6px 10px; font-size:13px; }
+ main { padding:4px 14px 40px; }
+ .msg { display:grid; grid-template-columns:104px 58px 26px 1fr; gap:10px; padding:9px 0;
+        align-items:center; border-bottom:1px solid var(--panel2); }
+ .msg.has-img { grid-template-columns:104px 58px 26px 1fr 86px; }
+ .t { color:var(--muted); font-size:12px; white-space:nowrap; }
+ .s { color:var(--green); font-weight:600; overflow:hidden; text-overflow:ellipsis;
+      white-space:nowrap; max-width:58px; text-align:right; }
+ .c { font-size:13px; line-height:1.6; white-space:pre-wrap;
+      word-break:break-word; }
+ .c .sub { color:var(--muted); }
+ .msg.sys .c { color:var(--sys); }
+ .msg.me .c { color:var(--me); }
+ .msg.has-me .c { background:var(--me-bg); border-radius:6px; padding:2px 6px; }
+ .msg.flash { animation:flash 1.2s ease; }
+ @keyframes flash { 0%,100% { background:transparent; } 30% { background:var(--flash); } }
+ .at { color:var(--accent); font-weight:700; }
+ .at-me { color:var(--red); font-weight:700; }
+ .ava { position:relative; width:26px; height:26px; border-radius:9px; overflow:hidden;
+   background:var(--panel2) no-repeat center/26px 26px; cursor:default; user-select:none; }
+ .ava img { position:absolute; inset:0; width:100%; height:100%; object-fit:cover;
+   cursor:default; }
+ .stack { position:relative; width:78px; height:54px; cursor:zoom-in; }
+ .stack img.thumb { position:absolute; top:0; width:50px; height:50px; object-fit:cover;
+   border-radius:6px; border:1px solid var(--border2); background:var(--panel2);
+   box-shadow:0 2px 8px #0006; }
+ .stack img.thumb:nth-child(1){ left:0; z-index:3; }
+ .stack img.thumb:nth-child(2){ left:12px; top:3px; z-index:2; }
+ .stack img.thumb:nth-child(3){ left:24px; top:6px; z-index:1; }
+ .stack:hover img.thumb { border-color:var(--accent); }
+ .stack .cnt { position:absolute; right:0; bottom:-2px; background:var(--accent); color:var(--panel);
+   font-size:10px; font-weight:700; border-radius:8px; padding:0 5px; z-index:4; }
+ #viewer { position:fixed; inset:0; background:var(--overlay); display:none; z-index:99;
+   align-items:center; justify-content:center; }
+ #viewer.open { display:flex; }
+ #viewer img#vimg { max-width:88vw; max-height:82vh; border-radius:8px;
+   box-shadow:0 10px 50px #0008; }
+ #viewer .vbtn { position:absolute; top:50%; transform:translateY(-50%); width:48px; height:48px;
+   background:var(--btn); color:var(--text); border:1px solid var(--border2); border-radius:50%;
+   font-size:24px; cursor:pointer; opacity:.92; }
+ #viewer .vbtn:hover { background:var(--btn-hover); }
+ #vprev { left:14px; }
+ #vnext { right:14px; }
+ #vclose { position:absolute; top:18px; right:14px; background:var(--btn); color:var(--text);
+   border:1px solid var(--border2); border-radius:8px; padding:8px 14px; font-size:13px; cursor:pointer; }
+ #vinfo { position:absolute; bottom:20px; left:50%; transform:translateX(-50%);
+   background:var(--panel); color:var(--muted2); font-size:13px; padding:6px 14px; border-radius:8px;
+   white-space:nowrap; }
+ #err { color:var(--red); padding:12px 0; }
+ #composer { position:fixed; left:0; right:0; bottom:0; display:none; gap:10px;
+   padding:10px 14px; background:var(--panel); border-top:1px solid var(--border); }
+ #composer.on { display:flex; }
+ #input { flex:1; resize:none; height:44px; background:var(--bg); color:var(--text);
+   border:1px solid var(--border2); border-radius:8px; padding:10px 12px; font-size:13px;
+   font-family:inherit; outline:none; }
+ #input:focus { border-color:var(--accent); }
+ #send { background:var(--green); color:var(--panel); border:0; font-weight:700; padding:0 18px; }
+ #toast { position:fixed; right:14px; bottom:76px; background:var(--btn); color:var(--green);
+   padding:8px 14px; border-radius:8px; font-size:12px; opacity:0;
+   transition:opacity .2s; pointer-events:none; }
+ #toast.show { opacity:1; }
+ #toast.bad { color:var(--red); }
+ #settings { position:fixed; inset:0; background:var(--overlay); display:none;
+   align-items:center; justify-content:center; z-index:120; }
+ #settings.open { display:flex; }
+ .card { width:min(400px, 94vw); background:var(--panel); border:1px solid var(--border2); border-radius:14px;
+   padding:18px 20px; box-shadow:0 20px 60px #0007; }
+ .card h2 { margin:0 0 14px; font-size:15px; }
+ .row { display:flex; align-items:center; justify-content:space-between; gap:12px;
+   padding:11px 0; border-top:1px solid var(--border); }
+ .row:first-of-type { border-top:0; }
+ .seg { display:flex; background:var(--seg); border:1px solid var(--border2); border-radius:8px;
+   overflow:hidden; flex-wrap:wrap; }
+ .seg button { border:0; border-radius:0; background:transparent; padding:6px 10px; font-size:12px; }
+ .seg button.on { background:var(--accent); color:var(--panel); font-weight:700; }
+ .switch { position:relative; width:44px; height:24px; display:inline-block; }
+ .switch input { opacity:0; width:0; height:0; }
+ .switch span { position:absolute; inset:0; background:var(--border2); border-radius:12px;
+   transition:.2s; cursor:pointer; }
+ .switch span::before { content:""; position:absolute; width:18px; height:18px; left:3px; top:3px;
+   background:var(--panel); border-radius:50%; transition:.2s; }
+ .switch input:checked + span { background:var(--accent); }
+ .switch input:checked + span::before { transform:translateX(20px); }
+ .hint { color:var(--muted); font-size:12px; line-height:1.6; margin:12px 0 0; }
+ .card .foot { display:flex; justify-content:flex-end; margin-top:14px; }
+ /* 悬浮滚动条：不占布局宽度，悬停才显形 */
+ html { scrollbar-width:none; }
+ html::-webkit-scrollbar, body::-webkit-scrollbar { width:0; height:0; }
+ #sb { position:fixed; top:0; right:0; bottom:0; width:12px; z-index:60;
+   pointer-events:none; opacity:0; transition:opacity .25s; }
+ #sb.show { opacity:1; }
+ #sbThumb { position:absolute; right:3px; width:7px; border-radius:4px;
+   background:var(--muted2); opacity:.55; pointer-events:auto; transition:opacity .15s, width .15s; }
+ #sb.show #sbThumb { opacity:.9; }
+ #sbThumb:hover { opacity:1; width:9px; right:2px; }
+ #sbThumb:active { opacity:1; }
+</style>
+</head>
+<body>
+<header>
+  <div class="top">
+    <select id="sel" onchange="switchGroup(this.value)" title="选择会话"></select>
+    <button id="settingsBtn" onclick="openSettings()" title="设置">⚙</button>
+  </div>
+  <div class="sub" id="meta">加载中…</div>
+  <div id="stats"></div>
+</header>
+<main id="list"></main>
+<div id="composer">
+  <textarea id="input" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+  <button id="send" onclick="send()">发送</button>
+</div>
+<div id="viewer">
+  <img id="vimg" alt="">
+  <button class="vbtn" id="vprev" onclick="stepViewer(-1)" title="上一张">‹</button>
+  <button class="vbtn" id="vnext" onclick="stepViewer(1)" title="下一张">›</button>
+  <button id="vclose" onclick="closeViewer()">✕ 关闭</button>
+  <div id="vinfo"></div>
+</div>
+<div id="settings">
+  <div class="card">
+    <h2>设置</h2>
+    <div class="row">
+      <span>界面风格</span>
+      <div class="seg">
+        <button data-theme-btn="dark" onclick="setTheme('dark')">深色</button>
+        <button data-theme-btn="light" onclick="setTheme('light')">浅色</button>
+      </div>
+    </div>
+    <div class="row">
+      <span>自动刷新间隔</span>
+      <div class="seg">
+        <button data-poll="1000" onclick="setPoll(1000)">1 秒</button>
+        <button data-poll="2000" onclick="setPoll(2000)">2 秒</button>
+        <button data-poll="5000" onclick="setPoll(5000)">5 秒</button>
+        <button data-poll="10000" onclick="setPoll(10000)">10 秒</button>
+      </div>
+    </div>
+    <div class="row">
+      <span>允许发送消息</span>
+      <label class="switch">
+        <input type="checkbox" id="sendSwitch" onchange="toggleSend(this.checked)">
+        <span></span>
+      </label>
+    </div>
+    <p class="hint">发送需要企业批准 <code>im:message.send_as_user</code>；未批准时会尝试以机器人身份发送，机器人需已在群里。</p>
+    <div class="foot"><button onclick="closeSettings()">关闭</button></div>
+  </div>
+</div>
+<div id="toast"></div>
+<div id="sb"><div id="sbThumb"></div></div>
+<script>
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+let ME = '段超';
+let current = localStorage.getItem('feishu_group') || 'g26';
+let pollMs = +(localStorage.getItem('feishu_poll') || 1000);
+let sendEnabled = false;
+let msgCount = 0;
+let MENTION_POS = {}, MENTION_IDX = {};
+const ALL_IMGS = [], IMG_CACHE = new Map(), AVA_CACHE = new Map();
+let vList = [], vIdx = -1, vToken = 0;
+
+function isLight(){ return document.body.dataset.theme === 'light'; }
+function esc(s){return (s||"").replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+function fmtAt(text){
+  return text.replace(/@([\u4e00-\u9fa5A-Za-z0-9_.\-]+)/g, (all, name) =>
+    name === ME ? '<span class="at-me">@'+name+'</span>' : '<span class="at">@'+name+'</span>');
+}
+async function imgSrc(mid, key){
+  const k = mid + ':' + key;
+  if(IMG_CACHE.has(k)) return IMG_CACHE.get(k);
+  const src = await invoke('image_data', { mid, key });
+  IMG_CACHE.set(k, src);
+  return src;
+}
+async function avatarSrc(uid){
+  if(AVA_CACHE.has(uid)) return AVA_CACHE.get(uid);
+  let url = null;
+  try{ url = await invoke('get_avatar', { uid }); }catch(e){ url = null; }
+  AVA_CACHE.set(uid, url);
+  return url;
+}
+function toast(msg, ok=true){
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.className = 'show' + (ok ? '' : ' bad');
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => { t.className = ''; }, 2500);
+}
+
+/* ---------- 状态行 ---------- */
+function metaBase(){
+  const sec = Math.round(pollMs / 1000);
+  return msgCount + ' 条 · 自动刷新 ' + sec + ' 秒';
+}
+function tickClock(){
+  const meta = document.getElementById('meta');
+  if(!meta.dataset.base) return;
+  meta.textContent = meta.dataset.base + ' · ' +
+    new Date().toLocaleTimeString('zh-CN', { hour12:false });
+}
+
+/* ---------- 群切换 ---------- */
+function switchGroup(g){
+  current = g;
+  localStorage.setItem('feishu_group', g);
+  document.getElementById('list').innerHTML = '';
+  document.getElementById('stats').innerHTML = '';
+  const meta = document.getElementById('meta');
+  meta.dataset.base = '';
+  meta.textContent = '加载中…';
+  invoke('watch_group', { group: g, intervalMs: pollMs });
+}
+function watchCurrent(){
+  invoke('watch_group', { group: current, intervalMs: pollMs });
+}
+function jumpMention(el){
+  const name = el.dataset.name;
+  const arr = MENTION_POS[name] || [];
+  if(!arr.length) return;
+  const k = MENTION_IDX[name] || 0;
+  const row = document.querySelectorAll('#list .msg')[arr[k]];
+  if(!row) return;
+  row.scrollIntoView({behavior:'smooth', block:'center'});
+  row.classList.remove('flash');
+  void row.offsetWidth;
+  row.classList.add('flash');
+  document.getElementById('meta').textContent =
+    (document.getElementById('meta').dataset.base || '') +
+    ' · 定位 @' + name + ' ' + (k+1) + '/' + arr.length;
+  MENTION_IDX[name] = (k + 1) % arr.length;
+}
+
+/* ---------- 主题 ---------- */
+function setTheme(t){
+  document.body.dataset.theme = t;
+  localStorage.setItem('feishu_theme', t);
+  document.querySelectorAll('[data-theme-btn]').forEach(b =>
+    b.classList.toggle('on', b.dataset.themeBtn === t));
+  lastSig = '';
+  renderData(lastPayload);
+}
+function initTheme(){
+  const t = localStorage.getItem('feishu_theme') || 'dark';
+  document.body.dataset.theme = t;
+  document.querySelectorAll('[data-theme-btn]').forEach(b =>
+    b.classList.toggle('on', b.dataset.themeBtn === t));
+}
+
+/* ---------- 刷新间隔 ---------- */
+function markPollUI(){
+  const btns = [...document.querySelectorAll('[data-poll]')];
+  if(!btns.some(b => +b.dataset.poll === pollMs)) pollMs = 1000;
+  btns.forEach(b => b.classList.toggle('on', +b.dataset.poll === pollMs));
+}
+function setPoll(ms){
+  pollMs = ms;
+  localStorage.setItem('feishu_poll', String(ms));
+  markPollUI();
+  const meta = document.getElementById('meta');
+  if(meta.dataset.base){
+    meta.dataset.base = metaBase();
+    meta.textContent = meta.dataset.base;
+  }
+  watchCurrent();
+  toast('自动刷新已改为 ' + Math.round(ms/1000) + ' 秒');
+}
+
+/* ---------- 设置 ---------- */
+function openSettings(){
+  document.getElementById('sendSwitch').checked = sendEnabled;
+  markPollUI();
+  document.getElementById('settings').classList.add('open');
+}
+function closeSettings(){ document.getElementById('settings').classList.remove('open'); }
+document.getElementById('settings').addEventListener('click', e => {
+  if(e.target.id === 'settings') closeSettings();
+});
+document.addEventListener('keydown', e => {
+  if(e.key === 'Escape' && document.getElementById('settings').classList.contains('open')) closeSettings();
+});
+function renderSendUI(){
+  document.getElementById('composer').classList.toggle('on', sendEnabled);
+  document.getElementById('sendSwitch').checked = sendEnabled;
+}
+async function toggleSend(enabled){
+  sendEnabled = enabled;
+  try{
+    await invoke('set_send_enabled', { enabled });
+    renderSendUI();
+    toast(enabled ? '已开启发送（需企业权限）' : '已关闭发送');
+  }catch(e){
+    sendEnabled = !enabled;
+    renderSendUI();
+    toast(String(e), false);
+  }
+}
+async function initConfig(){
+  const cfg = await invoke('get_config');
+  sendEnabled = !!cfg.send_enabled;
+  renderSendUI();
+}
+
+/* ---------- 列表渲染 ---------- */
+let lastPayload = null, lastSig = '';
+
+function renderData(j){
+  if(!j) return;
+  const sig = j.messages.map(m => m.id + ':' + m.content).join('|');
+  if(sig === lastSig) return;
+  lastSig = sig;
+  const list = document.getElementById('list');
+  document.title = j.chat_name;
+
+  const mentionPos = {};
+  ALL_IMGS.length = 0;
+  const rows = j.messages.map((m,i)=>{
+    let text = esc(m.content.replace(/!\[[^\]]*\]\(img_[^)]+\)/g, '').trim());
+    if(m.kind === 'image') text = '<span class="sub">[图片]</span>';
+    const names = [...m.content.matchAll(/@([\u4e00-\u9fa5A-Za-z0-9_.\-]+)/g)].map(x=>x[1]);
+    names.forEach(n=>{
+      if(!mentionPos[n]) mentionPos[n] = [];
+      if(mentionPos[n][mentionPos[n].length-1] !== i) mentionPos[n].push(i);
+    });
+    const isMe = m.content.includes('@'+ME);
+
+    const keys = [...m.content.matchAll(/!\[[^\]]*\]\((img_[A-Za-z0-9_\-]+)\)/g)].map(x=>x[1]);
+    if(m.kind === 'image'){
+      const km = m.content.match(/"image_key"\s*:\s*"([^"]+)"/);
+      if(km) keys.push(km[1]);
+    }
+    const start = ALL_IMGS.length;
+    keys.forEach(k => ALL_IMGS.push({ mid: m.id, key: k, sender: m.sender || '系统', time: m.time }));
+    let stack = '';
+    if(keys.length){
+      const thumbs = keys.slice(0,3).map(k =>
+        '<img class="thumb" loading="lazy" data-mid="'+m.id+'" data-key="'+k+'" alt="">').join('');
+      stack = '<div class="stack" onclick="openViewer(' + start + ')" title="点击查看大图">' +
+              thumbs + (keys.length>1 ? '<span class="cnt">'+keys.length+'</span>' : '') + '</div>';
+    }
+
+    const nm = m.sender || '系统';
+    const initial = nm.slice(0, 1);
+    const hue = [...nm].reduce((a,c) => a + c.charCodeAt(0), 0) % 360;
+    const light = isLight();
+    const avaBg = 'hsl('+hue+','+(light?45:35)+'%,'+(light?58:32)+'%)';
+    const nameStyle = ' style="color:hsl('+hue+','+(light?60:65)+'%,'+(light?40:72)+'%)"';
+    const xesc = s => (s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[c]));
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26">'+
+                '<rect width="26" height="26" rx="9" ry="9" fill="'+avaBg+'"/>'+
+                '<text x="13" y="13" text-anchor="middle" dominant-baseline="central" '+
+                'font-size="11" font-weight="700" '+
+                'fill="#FFFFFF" font-family="Microsoft YaHei UI,sans-serif">'+xesc(initial)+'</text></svg>';
+    const avaUri = encodeURIComponent(svg);
+    const ava = '<div class="ava" style="background-image:url(&quot;data:image/svg+xml;charset=utf-8,'+avaUri+'&quot;)">'+
+                (m.uid ? '<img loading="lazy" data-uid="'+m.uid+'" alt="">' : '')+
+                '</div>';
+
+    const cls=(m.kind==='system'?'sys ':'')+(m.sender===ME?'me ':'')+(isMe?'has-me':'')+(keys.length?' has-img':'');
+    return '<div class="msg '+cls+'" data-me="'+(isMe?1:0)+'">'+
+           '<div class="t">'+esc(m.time)+'</div>'+
+           '<div class="s"'+nameStyle+'>'+esc(nm)+'</div>'+
+           ava+
+           '<div class="c">'+fmtAt(text)+'</div>'+stack+'</div>';
+  }).join('');
+  list.innerHTML = rows;
+
+  document.querySelectorAll('#list img[data-key]').forEach(async el => {
+    try{ el.src = await imgSrc(el.dataset.mid, el.dataset.key); }catch(e){ el.remove(); }
+  });
+  document.querySelectorAll('#list .ava img[data-uid]').forEach(async el => {
+    const u = await avatarSrc(el.dataset.uid);
+    if(u) el.src = u; else el.remove();
+  });
+
+  MENTION_POS = mentionPos;
+  MENTION_IDX = {};
+  const chips = Object.entries(mentionPos)
+    .sort((a,b) => b[1].length - a[1].length)
+    .map(([n,arr]) =>
+      '<span class="chip" data-name="'+n+'" onclick="jumpMention(this)">@'+esc(n)+
+      '（'+arr.length+' 条）</span>').join('');
+  document.getElementById('stats').innerHTML =
+    '<span class="stat">消息（' + j.messages.length + ' 条）</span>' + chips;
+
+  msgCount = j.messages.length;
+  const meta = document.getElementById('meta');
+  meta.dataset.base = metaBase();
+  meta.textContent = meta.dataset.base + ' · ' +
+    new Date().toLocaleTimeString('zh-CN', { hour12:false });
+  sbUpdate();
+}
+
+/* ---------- 图片查看 ---------- */
+async function openViewer(i){
+  if(!ALL_IMGS.length) return;
+  const mid = ALL_IMGS[i].mid;
+  vList = ALL_IMGS.filter(x => x.mid === mid);
+  vIdx = vList.indexOf(ALL_IMGS[i]);
+  if(vIdx < 0) vIdx = 0;
+  document.getElementById('viewer').classList.add('open');
+  await renderViewer();
+}
+function closeViewer(){
+  document.getElementById('viewer').classList.remove('open');
+  vList = []; vIdx = -1; vToken++;
+}
+async function stepViewer(d){
+  if(!vList.length) return;
+  vIdx = (vIdx + d + vList.length) % vList.length;
+  await renderViewer();
+}
+async function renderViewer(){
+  const it = vList[vIdx];
+  if(!it) return;
+  const token = ++vToken;
+  const img = document.getElementById('vimg');
+  const info = document.getElementById('vinfo');
+  info.textContent = (vIdx+1) + ' / ' + vList.length + ' · ' + it.sender + ' · ' + it.time + ' · 加载中…';
+  try{
+    const src = await imgSrc(it.mid, it.key);
+    if(token !== vToken) return;
+    img.src = src;
+    info.textContent = (vIdx+1) + ' / ' + vList.length + ' · ' + it.sender + ' · ' + it.time;
+  }catch(e){
+    if(token !== vToken) return;
+    info.textContent = '图片加载失败：' + e;
+  }
+}
+document.addEventListener('keydown', e => {
+  if(!document.getElementById('viewer').classList.contains('open')) return;
+  if(e.key === 'Escape') closeViewer();
+  if(e.key === 'ArrowLeft') stepViewer(-1);
+  if(e.key === 'ArrowRight') stepViewer(1);
+});
+document.getElementById('viewer').addEventListener('click', e => {
+  if(e.target.id === 'viewer') closeViewer();
+});
+
+/* ---------- 发送 ---------- */
+const input = document.getElementById('input');
+input.addEventListener('keydown', e => {
+  if(e.key === 'Enter' && !e.shiftKey){ e.preventDefault(); send(); }
+});
+async function send(){
+  const text = input.value.trim();
+  if(!text) return;
+  const b = document.getElementById('send');
+  b.disabled = true; b.textContent = '发送中…';
+  try{
+    const identity = await invoke('send_message', { group: current, text });
+    input.value = '';
+    toast(identity === 'bot' ? '已发送（机器人身份）' : '已发送');
+  }catch(e){ toast(String(e), false); }
+  finally{ b.disabled = false; b.textContent = '发送'; }
+}
+
+/* ---------- 悬浮滚动条 ---------- */
+const sb = document.getElementById('sb');
+const sbThumb = document.getElementById('sbThumb');
+const SB_THUMB_H = 64;   // thumb 固定长度，不随内容多少变化
+let sbDrag = null, sbHideTimer = 0;
+function sbMetrics(){
+  const doc = document.documentElement;
+  const headBottom = document.querySelector('header').getBoundingClientRect().bottom;
+  const trackH = Math.max(0, window.innerHeight - headBottom);
+  const scrollable = doc.scrollHeight - doc.clientHeight;
+  return { headBottom, trackH, scrollable };
+}
+function sbUpdate(){
+  const doc = document.documentElement;
+  const { headBottom, trackH, scrollable } = sbMetrics();
+  if(scrollable <= 2 || trackH < SB_THUMB_H + 8){
+    sb.classList.remove('show');
+    return;
+  }
+  sb.style.top = Math.round(headBottom) + 'px';
+  sbThumb.style.height = SB_THUMB_H + 'px';
+  const maxTop = trackH - SB_THUMB_H;
+  const top = Math.round(Math.min(1, Math.max(0, doc.scrollTop / scrollable)) * maxTop);
+  sbThumb.style.top = top + 'px';
+}
+function sbShow(){
+  sbUpdate();
+  sb.classList.add('show');
+  clearTimeout(sbHideTimer);
+}
+function sbHideSoon(ms){
+  clearTimeout(sbHideTimer);
+  sbHideTimer = setTimeout(() => { if(!sbDrag) sb.classList.remove('show'); }, ms);
+}
+document.addEventListener('mousemove', e => {
+  if(sbDrag) return;
+  if(e.clientX >= window.innerWidth - 26) sbShow();
+  else sbHideSoon(500);
+});
+document.addEventListener('mouseleave', () => { if(!sbDrag) sbHideSoon(200); });
+window.addEventListener('scroll', () => { sbShow(); sbHideSoon(1200); }, { passive:true });
+window.addEventListener('resize', sbUpdate);
+sbThumb.addEventListener('mousedown', e => {
+  e.preventDefault();
+  sbDrag = { y: e.clientY, scroll: document.documentElement.scrollTop };
+  sbShow();
+});
+document.addEventListener('mousemove', e => {
+  if(!sbDrag) return;
+  const doc = document.documentElement;
+  const { trackH, scrollable } = sbMetrics();
+  const maxTop = Math.max(1, trackH - SB_THUMB_H);
+  doc.scrollTop = sbDrag.scroll + (e.clientY - sbDrag.y) * (scrollable / maxTop);
+  sbUpdate();
+});
+document.addEventListener('mouseup', () => {
+  if(sbDrag){ sbDrag = null; sbHideSoon(1200); }
+});
+
+/* ---------- 启动 ---------- */
+(async function(){
+  initTheme();
+  markPollUI();
+  try{
+    const groups = await invoke('list_groups');
+    const sel = document.getElementById('sel');
+    sel.innerHTML = groups.map(g => '<option value="'+g.key+'">'+esc(g.name)+'</option>').join('');
+    if(!groups.some(g => g.key === current)) current = groups[0].key;
+    sel.value = current;
+
+    await initConfig();
+
+    await listen('feishu-messages', ev => {
+      const j = ev.payload;
+      if(j.group !== current) return;
+      lastPayload = j;
+      renderData(j);
+    });
+    await listen('feishu-error', ev => {
+      const j = ev.payload;
+      if(j.group !== current) return;
+      const meta = document.getElementById('meta');
+      meta.dataset.base = '';
+      meta.textContent = '同步失败：' + j.error;
+      if(!document.getElementById('list').children.length)
+        document.getElementById('list').innerHTML = '<div id="err">' + esc(j.error) + '</div>';
+    });
+
+    watchCurrent();
+    setInterval(tickClock, 1000);
+  }catch(e){
+    document.getElementById('list').innerHTML = '<div id="err">初始化失败：'+esc(String(e))+'</div>';
+  }
+})();
+</script>
+</body>
+</html>
