@@ -12,9 +12,10 @@
       {
         "title": "飞书只读客户端",
         "width": 979,
-        "height": 907,
+        "height": 914,
         "minWidth": 420,
-        "minHeight": 620
+        "minHeight": 620,
+        "visible": false
       }
     ],
     "security": {

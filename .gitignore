@@ -1,6 +1,9 @@
 /target
 /screenshot.png
+/startup.log
 /click.ps1
 /info.ps1
 /shot.ps1
+/shot2.ps1
 /move.ps1
+/movewin.ps1

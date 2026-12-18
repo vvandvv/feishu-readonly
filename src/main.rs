@@ -35,7 +35,8 @@ struct PollCfg {
 struct AppState {
     send_enabled: Mutex<bool>,
     poll: Mutex<PollCfg>,
-    geom_saved_at: Mutex<Instant>,
+    /// 待落盘的窗口几何：值 + 最后一次变动时间（防抖，静止 800ms 后写盘）
+    pending_geom: Mutex<Option<(Geom, Instant)>>,
 }
 
 #[derive(Serialize)]
@@ -62,7 +63,7 @@ struct Config {
     window: Option<Geom>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, Default)]
 struct Geom {
     x: i32,
     y: i32,
@@ -261,6 +262,30 @@ fn wait_tick(app: &tauri::AppHandle, ms: u64) -> bool {
     false
 }
 
+/// 窗口几何落盘线程：移动/缩放停止 800ms 后写一次，避免拖动过程中反复写盘
+fn spawn_geom_saver(app: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(600));
+        let pending = {
+            let st = app.state::<AppState>();
+            let p = st.pending_geom.lock().unwrap();
+            match *p {
+                Some((g, at)) if at.elapsed() >= Duration::from_millis(800) => Some(g),
+                _ => None,
+            }
+        };
+        if let Some(g) = pending {
+            {
+                let st = app.state::<AppState>();
+                *st.pending_geom.lock().unwrap() = None;
+            }
+            let mut cfg = load_config();
+            cfg.window = Some(g);
+            let _ = save_config(&cfg);
+        }
+    });
+}
+
 fn spawn_poller(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let mut last_group = String::new();
@@ -439,23 +464,35 @@ fn main() {
                     interval_ms: 0,
                     dirty: false,
                 }),
-                geom_saved_at: Mutex::new(Instant::now()),
+                pending_geom: Mutex::new(None),
             });
 
-            // 恢复上次关闭时的窗口尺寸与位置
-            if let Some(g) = init_geom {
-                if let Some(w) = app.get_webview_window("main") {
+            // 恢复上次关闭时的窗口尺寸与位置，再显示，避免先大后小的跳变
+            if let Some(w) = app.get_webview_window("main") {
+                if let Some(g) = init_geom {
                     let _ = w.set_size(tauri::PhysicalSize::new(g.w.max(320), g.h.max(240)));
                     if geom_visible(app.handle(), g) {
                         let _ = w.set_position(tauri::PhysicalPosition::new(g.x, g.y));
                     }
                 }
+                let _ = w.show();
             }
+
+            spawn_geom_saver(app.handle().clone());
 
             spawn_poller(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
+            // 关闭时保存最终几何，避免节流跳过最后一次移动/缩放
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
+                    let mut cfg = load_config();
+                    cfg.window = Some(Geom { x: pos.x, y: pos.y, w: size.width, h: size.height });
+                    let _ = save_config(&cfg);
+                }
+                return;
+            }
             if !matches!(
                 event,
                 tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)
@@ -463,16 +500,11 @@ fn main() {
                 return;
             }
             let st = window.state::<AppState>();
-            let mut last = st.geom_saved_at.lock().unwrap();
-            if last.elapsed() < Duration::from_millis(700) {
-                return;
-            }
-            *last = Instant::now();
-            drop(last);
             if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
-                let mut cfg = load_config();
-                cfg.window = Some(Geom { x: pos.x, y: pos.y, w: size.width, h: size.height });
-                let _ = save_config(&cfg);
+                *st.pending_geom.lock().unwrap() = Some((
+                    Geom { x: pos.x, y: pos.y, w: size.width, h: size.height },
+                    Instant::now(),
+                ));
             }
         })
         .invoke_handler(tauri::generate_handler![
