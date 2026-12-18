@@ -47,11 +47,17 @@
         margin:0 -6px; border-radius:6px;
         align-items:center; border-bottom:1px solid var(--panel2); }
  .msg.has-img { grid-template-columns:54px 58px 26px 1fr 86px; }
- .msg.alt { background:var(--zebra); }
  .msg:hover { background:var(--zebra2); }
  .day { display:flex; align-items:center; gap:10px; padding:10px 0 2px;
         color:var(--muted); font-size:12px; font-weight:600; }
  .day::before, .day::after { content:""; flex:1; height:1px; background:var(--border); }
+ .sysgrp { display:flex; align-items:center; gap:8px; margin:10px 0 2px; padding:7px 10px;
+        background:var(--panel2); border:1px dashed var(--border2); border-radius:8px;
+        color:var(--muted); font-size:12px; cursor:pointer; user-select:none; }
+ .sysgrp:hover { border-color:var(--accent); color:var(--muted2); }
+ .sysgrp .range { color:var(--muted); opacity:.8; }
+ .sysgrp .tg { margin-left:auto; color:var(--accent); white-space:nowrap; }
+ .sysgrp-body[hidden] { display:none; }
  .t { color:var(--muted); font-size:12px; white-space:nowrap; }
  .s { color:var(--green); font-weight:600; overflow:hidden; text-overflow:ellipsis;
       white-space:nowrap; max-width:58px; text-align:right; }
@@ -59,10 +65,6 @@
       word-break:break-word; }
  .c .sub { color:var(--muted); }
  .msg.sys .c { color:var(--sys); }
- .msg.sys.collapsed { cursor:pointer; }
- .msg.sys.collapsed .c { white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
-      font-size:12px; opacity:.85; }
- .msg.sys.collapsed .t, .msg.sys.collapsed .s { opacity:.6; }
  .msg.me .c { color:var(--me); }
  .msg.has-me .c { background:var(--me-bg); border-radius:6px; padding:2px 6px; }
  .msg.flash { animation:flash 1.2s ease; }
@@ -425,22 +427,16 @@ function renderData(j){
   ALL_IMGS.length = 0;
   const out = [];
   let lastDay = '';
+  let i = 0, gid = 0;
+  let buf = [];
 
-  shown.forEach((m, i) => {
-    const parts = (m.time || '').split(' ');
-    const day = parts[0] || '';
-    const hhmm = (parts[1] || '').slice(0, 5);
-    if(day && day !== lastDay){
-      out.push('<div class="day">' + esc(dayLabel(day)) + '</div>');
-      lastDay = day;
-    }
-
+  const emitMsg = (m, hhmm, idx) => {
     let text = esc(m.content.replace(/!\[[^\]]*\]\(img_[^)]+\)/g, '').trim());
     if(m.kind === 'image') text = '<span class="sub">[图片]</span>';
     const names = [...m.content.matchAll(/@([\u4e00-\u9fa5A-Za-z0-9_.\-]+)/g)].map(x=>x[1]);
     names.forEach(n=>{
       if(!mentionPos[n]) mentionPos[n] = [];
-      if(mentionPos[n][mentionPos[n].length-1] !== i) mentionPos[n].push(i);
+      if(mentionPos[n][mentionPos[n].length-1] !== idx) mentionPos[n].push(idx);
     });
     const isMe = m.content.includes('@'+ME);
 
@@ -476,18 +472,49 @@ function renderData(j){
                 (m.uid ? '<img loading="lazy" data-uid="'+m.uid+'" alt="">' : '')+
                 '</div>';
 
-    const cls = (m.kind === 'system' ? 'sys collapsed ' : '') +
+    const cls = (m.kind === 'system' ? 'sys ' : '') +
                 (m.sender === ME ? 'me ' : '') +
                 (isMe ? 'has-me' : '') +
-                (keys.length ? ' has-img' : '') +
-                (i % 2 ? ' alt' : '');
-    out.push('<div class="msg '+cls+'" data-me="'+(isMe?1:0)+'">'+
-             '<div class="t">'+esc(hhmm)+'</div>'+
-             '<div class="s"'+nameStyle+'>'+esc(nm)+'</div>'+
-             ava+
-             '<div class="c" title="'+xesc(m.kind === 'system' ? '点击展开/收起' : '')+'">'+
-             linkify(fmtAt(text))+'</div>'+stack+'</div>');
+                (keys.length ? ' has-img' : '');
+    return '<div class="msg '+cls+'" data-me="'+(isMe?1:0)+'">'+
+           '<div class="t">'+esc(hhmm)+'</div>'+
+           '<div class="s"'+nameStyle+'>'+esc(nm)+'</div>'+
+           ava+
+           '<div class="c">'+linkify(fmtAt(text))+'</div>'+stack+'</div>';
+  };
+
+  const flushSys = () => {
+    if(!buf.length) return;
+    const items = buf; buf = [];
+    if(items.length === 1){
+      out.push(emitMsg(items[0].m, items[0].hhmm, i++));
+      return;
+    }
+    const id = 'sysgrp' + (gid++);
+    const a = items[items.length-1].hhmm, b = items[0].hhmm;
+    out.push('<div class="sysgrp" data-grp="'+id+'">' +
+             '<span>系统消息 '+items.length+' 条</span>' +
+             '<span class="range">'+esc(a)+' – '+esc(b)+'</span>' +
+             '<span class="tg">展开 ▾</span></div>');
+    out.push('<div class="sysgrp-body" id="'+id+'" hidden>');
+    items.forEach(({m, hhmm}) => out.push(emitMsg(m, hhmm, i++)));
+    out.push('</div>');
+  };
+
+  shown.forEach(m => {
+    const parts = (m.time || '').split(' ');
+    const day = parts[0] || '';
+    const hhmm = (parts[1] || '').slice(0, 5);
+    if(day && day !== lastDay){
+      flushSys();
+      out.push('<div class="day">' + esc(dayLabel(day)) + '</div>');
+      lastDay = day;
+    }
+    if(m.kind === 'system'){ buf.push({ m, hhmm }); return; }
+    flushSys();
+    out.push(emitMsg(m, hhmm, i++));
   });
+  flushSys();
   list.innerHTML = out.join('');
 
   document.querySelectorAll('#list img[data-key]').forEach(async el => {
@@ -551,8 +578,16 @@ document.addEventListener('click', e => {
       .catch(err => toast(String(err), false));
     return;
   }
-  const sys = t.closest('.msg.sys');
-  if(sys) sys.classList.toggle('collapsed');
+  const sys = t.closest('.sysgrp');
+  if(sys){
+    const body = document.getElementById(sys.dataset.grp);
+    if(body){
+      body.hidden = !body.hidden;
+      const tg = sys.querySelector('.tg');
+      if(tg) tg.textContent = body.hidden ? '展开 ▾' : '收起 ▴';
+      sbUpdate();
+    }
+  }
 });
 
 /* ---------- 图片查看 ---------- */
