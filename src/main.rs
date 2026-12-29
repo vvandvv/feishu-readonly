@@ -4,8 +4,9 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, State};
@@ -14,8 +15,11 @@ use tauri::{Emitter, Manager, State};
 use std::os::windows::process::CommandExt;
 
 const NO_WINDOW: u32 = 0x0800_0000;
+/// 输入栏占用的高度：开启发送时窗口向下增高这么多
+const COMPOSER_H: u32 = 65;
 const LARK: &str = r"C:\Users\duanchao\.trae-cn\plugins\trae-remote-official\lark\1.0.10\bin\lark-cli.exe";
 
+/// 动态会话列表拉取失败时的兜底
 const GROUPS: &[(&str, &str, &str)] = &[
     ("g26", "oc_073735923223647df707b77cac34f41d", "内部 GX Super 项目群"),
     ("d760", "oc_cad1f2e5463deb5c22dc1bf01e9c3525", "D760 智能座舱（MT2715）"),
@@ -34,10 +38,16 @@ struct PollCfg {
 
 struct AppState {
     send_enabled: Mutex<bool>,
+    send_identity: Mutex<String>,
     poll: Mutex<PollCfg>,
     /// 待落盘的窗口几何：值 + 最后一次变动时间（防抖，静止 800ms 后写盘）
     pending_geom: Mutex<Option<(Geom, Instant)>>,
+    /// @ 事件监听子进程，退出时终止
+    event_child: Mutex<Option<Child>>,
 }
+
+/// 最近一次拉到的会话（key=chat_id，name=群名），供 resolve 用
+static CHATS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 #[derive(Serialize)]
 struct GroupInfo {
@@ -45,7 +55,7 @@ struct GroupInfo {
     name: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct Msg {
     id: String,
     time: String,
@@ -57,10 +67,21 @@ struct Msg {
 
 #[derive(Serialize, Deserialize, Default)]
 struct Config {
-    #[serde(default)]
+    #[serde(default = "default_true")]
     send_enabled: bool,
+    /// 发送身份：user（本人，失败回退机器人）/ bot（固定机器人）
+    #[serde(default = "default_identity")]
+    send_identity: String,
     #[serde(default)]
     window: Option<Geom>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_identity() -> String {
+    "user".to_string()
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, Default)]
@@ -72,8 +93,18 @@ struct Geom {
 }
 
 fn resolve(group: &str) -> Option<(String, String)> {
+    let hit = {
+        let chats = lock(&CHATS);
+        chats.iter().find(|(k, _)| k == group).cloned()
+    };
+    if let Some((k, n)) = hit {
+        return Some((k, n));
+    }
     if group.starts_with("oc_") {
-        return Some((group.to_string(), format!("会话 {}", &group[group.len().saturating_sub(6)..])));
+        return Some((
+            group.to_string(),
+            format!("会话 {}", &group[group.len().saturating_sub(6)..]),
+        ));
     }
     GROUPS
         .iter()
@@ -136,7 +167,11 @@ fn load_config() -> Config {
         .ok()
         .and_then(|p| fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_else(|| Config {
+            send_enabled: true,
+            send_identity: default_identity(),
+            window: None,
+        })
 }
 
 fn save_config(cfg: &Config) -> Result<(), String> {
@@ -175,28 +210,167 @@ fn sniff_mime(b: &[u8]) -> &'static str {
     }
 }
 
-#[tauri::command]
-fn list_groups() -> Vec<GroupInfo> {
+/* ---------------- 本地消息库 ---------------- */
+
+fn db_path() -> Result<PathBuf, String> {
+    let d = dirs::data_dir()
+        .ok_or("无法定位数据目录")?
+        .join("feishu-tauri");
+    fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    Ok(d.join("messages.db"))
+}
+
+fn open_db() -> Result<rusqlite::Connection, String> {
+    let c = rusqlite::Connection::open(db_path()?).map_err(|e| e.to_string())?;
+    c.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE IF NOT EXISTS msg(
+             chat_id TEXT NOT NULL,
+             id      TEXT NOT NULL,
+             ts      TEXT,
+             sender  TEXT,
+             uid     TEXT,
+             kind    TEXT,
+             content TEXT,
+             PRIMARY KEY(chat_id, id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_msg_ts ON msg(chat_id, ts);
+         CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);",
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(c)
+}
+
+fn store_msgs(conn: &rusqlite::Connection, chat_id: &str, msgs: &[Msg]) -> Result<(), String> {
+    if msgs.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    {
+        let mut st = tx
+            .prepare(
+                "INSERT INTO msg(chat_id,id,ts,sender,uid,kind,content)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(chat_id,id) DO UPDATE SET
+                   ts=excluded.ts, sender=excluded.sender, uid=excluded.uid,
+                   kind=excluded.kind, content=excluded.content",
+            )
+            .map_err(|e| e.to_string())?;
+        for m in msgs {
+            st.execute(rusqlite::params![
+                chat_id, m.id, m.time, m.sender, m.uid, m.kind, m.content
+            ])
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+fn load_msgs(conn: &rusqlite::Connection, chat_id: &str, limit: i64) -> Vec<Msg> {
+    let mut out = Vec::new();
+    let mut st = match conn.prepare(
+        "SELECT id,ts,sender,uid,kind,content FROM msg
+         WHERE chat_id=?1 ORDER BY ts DESC, rowid DESC LIMIT ?2",
+    ) {
+        Ok(s) => s,
+        Err(_) => return out,
+    };
+    let rows = st.query_map(rusqlite::params![chat_id, limit], |r| {
+        Ok(Msg {
+            id: r.get(0)?,
+            time: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            sender: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            uid: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            kind: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            content: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+        })
+    });
+    if let Ok(rows) = rows {
+        for m in rows.flatten() {
+            out.push(m);
+        }
+    }
+    out.reverse();
+    out
+}
+
+fn cursor_get(conn: &rusqlite::Connection, chat_id: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT v FROM kv WHERE k=?1",
+        rusqlite::params![format!("cur:{chat_id}")],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+}
+
+fn cursor_set(conn: &rusqlite::Connection, chat_id: &str, iso: &str) {
+    let _ = conn.execute(
+        "INSERT INTO kv(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+        rusqlite::params![format!("cur:{chat_id}"), iso],
+    );
+}
+
+/// "2026-12-22 14:43" -> "2026-12-22T14:43:00+08:00"
+/// 本机与飞书服务端同为东八区，直接固定偏移；秒截到 00 保证同分钟内消息不丢
+fn to_iso(t: &str) -> Option<String> {
+    let (d, hm) = t.split_once(' ')?;
+    if d.len() != 10 || hm.len() < 5 {
+        return None;
+    }
+    Some(format!("{d}T{}:00+08:00", &hm[..5]))
+}
+
+/* ---------------- 命令 ---------------- */
+
+fn fallback_groups() -> Vec<GroupInfo> {
     GROUPS
         .iter()
         .map(|(k, _, n)| GroupInfo { key: k.to_string(), name: n.to_string() })
         .collect()
 }
 
-fn fetch_messages(group: &str) -> Result<(String, Vec<Msg>), String> {
-    let (cid, name) = resolve(group).ok_or_else(|| format!("未知分组：{group}"))?;
-    let v = run_lark(&[
-        "im",
-        "+chat-messages-list",
-        "--chat-id",
-        &cid,
-        "--order",
-        "desc",
-        "--page-size",
-        "50",
-        "--no-reactions",
-        "--json",
-    ])?;
+#[tauri::command]
+fn list_groups() -> Vec<GroupInfo> {
+    let mut out = Vec::new();
+    if let Ok(v) = run_lark(&["im", "+chat-list", "--as", "user", "--page-size", "100", "--json"]) {
+        if let Some(arr) = v["data"]["chats"].as_array() {
+            for c in arr {
+                let id = c["chat_id"].as_str().unwrap_or("");
+                let name = c["name"].as_str().unwrap_or("");
+                if id.starts_with("oc_") && !name.is_empty() {
+                    out.push(GroupInfo { key: id.to_string(), name: name.to_string() });
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return fallback_groups();
+    }
+    *lock(&CHATS) = out.iter().map(|g| (g.key.clone(), g.name.clone())).collect();
+    out
+}
+
+fn fetch_messages(group: &str, cursor: Option<&str>) -> Result<(String, String, Vec<Msg>), String> {
+    let (cid, name) = resolve(group).ok_or_else(|| format!("未知会话：{group}"))?;
+    let mut args: Vec<String> = vec![
+        "im".into(),
+        "+chat-messages-list".into(),
+        "--chat-id".into(),
+        cid.clone(),
+        "--order".into(),
+        "desc".into(),
+        "--page-size".into(),
+        "50".into(),
+        "--no-reactions".into(),
+    ];
+    if let Some(c) = cursor {
+        args.push("--start".into());
+        args.push(c.to_string());
+    }
+    args.push("--json".into());
+    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let v = run_lark(&refs)?;
+
     let mut msgs = Vec::new();
     if let Some(arr) = v["data"]["messages"].as_array() {
         for m in arr {
@@ -213,12 +387,13 @@ fn fetch_messages(group: &str) -> Result<(String, Vec<Msg>), String> {
             });
         }
     }
-    Ok((name, msgs))
+    Ok((cid, name, msgs))
 }
 
 #[tauri::command]
 fn get_messages(group: String) -> Result<Value, String> {
-    let (name, msgs) = fetch_messages(&group)?;
+    let (cid, name, msgs) = fetch_messages(&group, None)?;
+    let _ = open_db().and_then(|c| store_msgs(&c, &cid, &msgs));
     Ok(json!({ "chat_name": name, "messages": msgs }))
 }
 
@@ -284,10 +459,27 @@ fn spawn_geom_saver(app: tauri::AppHandle) {
                 *lock(&st.pending_geom) = None;
             }
             let mut cfg = load_config();
-            cfg.window = Some(g);
+            cfg.window = Some(content_geom(&app, g));
             let _ = save_config(&cfg);
         }
     });
+}
+
+/// 配置里只存「不含输入栏」的内容高度，避免每次启动都多长一截
+fn content_geom(app: &tauri::AppHandle, g: Geom) -> Geom {
+    let st = app.state::<AppState>();
+    let off = if *lock(&st.send_enabled) { COMPOSER_H } else { 0 };
+    Geom { h: g.h.saturating_sub(off).max(240), ..g }
+}
+
+fn error_text(e: &str) -> String {
+    if e.contains("out of the chat") || e.contains("230002") {
+        "机器人不在该会话，先把「段超's Feishu CLI」拉进群".to_string()
+    } else if e.contains("230027") {
+        "机器人无权读取该会话历史（应用侧权限限制）".to_string()
+    } else {
+        e.to_string()
+    }
 }
 
 fn spawn_poller(app: tauri::AppHandle) {
@@ -311,30 +503,57 @@ fn spawn_poller(app: tauri::AppHandle) {
                 continue;
             }
             let started = Instant::now();
-            match fetch_messages(&group) {
-                Ok((name, msgs)) => {
-                    last_err.clear();
-                    let sig = signature(&msgs);
-                    // 拉取期间又切了群，则丢弃
-                    if poll_snapshot(&app).0 != group {
-                        continue;
-                    }
-                    if group != last_group || sig != last_sig {
-                        last_group = group.clone();
-                        last_sig = sig;
-                        let _ = app.emit(
-                            "feishu-messages",
-                            json!({ "group": group, "chat_name": name, "messages": msgs }),
-                        );
-                    }
-                }
+            let conn = match open_db() {
+                Ok(c) => c,
                 Err(e) => {
-                    if poll_snapshot(&app).0 != group {
-                        continue;
-                    }
-                    if e != last_err {
-                        last_err = e.clone();
-                        let _ = app.emit("feishu-error", json!({ "group": group, "error": e }));
+                    let _ = app.emit("feishu-error", json!({ "group": group, "error": e }));
+                    std::thread::sleep(Duration::from_secs(3));
+                    continue;
+                }
+            };
+            match resolve(&group) {
+                None => {
+                    last_err = format!("未知会话：{group}");
+                }
+                Some((cid, _)) => {
+                    // 首轮无游标时拉最近 50 条，之后按游标只取增量
+                    let cursor = cursor_get(&conn, &cid);
+                    match fetch_messages(&group, cursor.as_deref()) {
+                        Ok((cid, name, fetched)) => {
+                            last_err.clear();
+                            if let Err(e) = store_msgs(&conn, &cid, &fetched) {
+                                let _ = app.emit("feishu-error", json!({ "group": group, "error": e }));
+                            }
+                            if let Some(newest) = fetched.iter().map(|m| m.time.as_str()).max() {
+                                if let Some(iso) = to_iso(newest) {
+                                    cursor_set(&conn, &cid, &iso);
+                                }
+                            }
+                            // 拉取期间又切了群，则丢弃
+                            if poll_snapshot(&app).0 != group {
+                                continue;
+                            }
+                            let all = load_msgs(&conn, &cid, 200);
+                            let sig = signature(&all);
+                            if group != last_group || sig != last_sig {
+                                last_group = group.clone();
+                                last_sig = sig;
+                                let _ = app.emit(
+                                    "feishu-messages",
+                                    json!({ "group": group, "chat_id": cid, "chat_name": name, "messages": all }),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            if poll_snapshot(&app).0 != group {
+                                continue;
+                            }
+                            let e = error_text(&e);
+                            if e != last_err {
+                                last_err = e.clone();
+                                let _ = app.emit("feishu-error", json!({ "group": group, "error": e }));
+                            }
+                        }
                     }
                 }
             }
@@ -344,6 +563,90 @@ fn spawn_poller(app: tauri::AppHandle) {
                 wait_tick(&app, interval - spent);
             }
         }
+    });
+}
+
+/// @ 事件监听：机器人长连接，只推「@机器人」的消息，用来做秒级提醒
+fn spawn_event_listener(app: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        let mut cmd = Command::new(LARK);
+        cmd.args(["event", "consume", "im.message.receive_v1", "--as", "bot", "--quiet"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(NO_WINDOW);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(_) => {
+                std::thread::sleep(Duration::from_secs(10));
+                continue;
+            }
+        };
+        let stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                std::thread::sleep(Duration::from_secs(10));
+                continue;
+            }
+        };
+        {
+            let st = app.state::<AppState>();
+            *lock(&st.event_child) = Some(child);
+        }
+
+        for line in BufReader::new(stdout).lines() {
+            let line = match line {
+                Ok(l) => l,
+                Err(_) => break,
+            };
+            let v: Value = match serde_json::from_str(line.trim()) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if v["type"].as_str() != Some("im.message.receive_v1") {
+                continue;
+            }
+            let chat_id = v["chat_id"].as_str().unwrap_or("").to_string();
+            let uid = v["sender_id"].as_str().unwrap_or("").to_string();
+            let mentioned: Vec<String> = v["mentions"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|m| m["name"].as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let payload = json!({
+                "chat_id": chat_id,
+                "message_id": v["message_id"].as_str().unwrap_or(""),
+                "uid": uid,
+                "content": v["content"].as_str().unwrap_or(""),
+                "ts_ms": v["create_time"].as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0),
+                "mentioned": mentioned,
+                "self": v["sender_type"].as_str() == Some("app"),
+            });
+            let _ = app.emit("feishu-at", payload);
+            // 正好是当前会话，立刻触发一次刷新
+            let st = app.state::<AppState>();
+            let mut p = lock(&st.poll);
+            if !chat_id.is_empty() && (p.group == chat_id || resolve(&p.group).map(|(c, _)| c == chat_id).unwrap_or(false)) {
+                p.dirty = true;
+            }
+        }
+        // 进程退出：清理句柄，退避后重连
+        let leftover = {
+            let st = app.state::<AppState>();
+            let mut g = lock(&st.event_child);
+            g.take()
+        };
+        if let Some(mut c) = leftover {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        std::thread::sleep(Duration::from_secs(5));
     });
 }
 
@@ -416,44 +719,79 @@ fn get_config() -> Config {
     load_config()
 }
 
+/// 开启/关闭输入栏时，让窗口向下增高或缩回，使列表可视高度保持不变
+fn resize_for_composer(window: &tauri::WebviewWindow, grow: bool) {
+    let (Ok(size), Ok(pos)) = (window.inner_size(), window.outer_position()) else {
+        return;
+    };
+    let mut h = if grow {
+        size.height + COMPOSER_H
+    } else {
+        size.height.saturating_sub(COMPOSER_H)
+    };
+    // 不允许长出屏幕（底部留 56px 给任务栏）
+    if let Ok(Some(m)) = window.current_monitor() {
+        let limit = m.position().y + m.size().height as i32 - 56;
+        if pos.y + h as i32 > limit {
+            h = (limit - pos.y).max(300) as u32;
+        }
+    }
+    let _ = window.set_size(tauri::PhysicalSize::new(size.width, h.max(300)));
+}
+
 #[tauri::command]
-fn set_send_enabled(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+fn set_send_enabled(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    let was = *lock(&state.send_enabled);
     let mut cfg = load_config();
     cfg.send_enabled = enabled;
     save_config(&cfg)?;
     *lock(&state.send_enabled) = enabled;
+    if was != enabled {
+        resize_for_composer(&window, enabled);
+    }
     Ok(())
 }
 
-fn send_as(cid: &str, text: &str, identity: &str) -> Result<(), String> {
-    run_lark(&[
-        "im",
-        "+messages-send",
-        "--chat-id",
-        cid,
-        "--text",
-        text,
-        "--as",
-        identity,
-        "--json",
-    ])
-    .map(|_| ())
-}
-
+/// 发送：默认先以本人身份发，失败（无权限/受限）再回退机器人
 #[tauri::command]
 fn send_message(state: State<'_, AppState>, group: String, text: String) -> Result<String, String> {
     if !*lock(&state.send_enabled) {
-        return Err("发送功能未启用（需在设置里开启，且企业已批准 im:message.send_as_user）".into());
+        return Err("发送已在设置里关闭".into());
     }
     let text = text.trim().to_string();
     if text.is_empty() {
         return Err("消息内容为空".into());
     }
-    let (cid, _) = resolve(&group).ok_or_else(|| format!("未知分组：{group}"))?;
-    if send_as(&cid, &text, "user").is_ok() {
-        return Ok("user".into());
+    let (cid, _) = resolve(&group).ok_or_else(|| format!("未知会话：{group}"))?;
+    let prefer = lock(&state.send_identity).clone();
+    let order: Vec<&str> = if prefer == "bot" { vec!["bot"] } else { vec!["user", "bot"] };
+    let mut last_err = String::new();
+    for ident in order {
+        match run_lark(&[
+            "im", "+messages-send", "--chat-id", &cid, "--text", &text, "--as", ident, "--json",
+        ]) {
+            Ok(_) => {
+                lock(&state.poll).dirty = true;
+                return Ok(ident.to_string());
+            }
+            Err(e) => last_err = error_text(&e),
+        }
     }
-    send_as(&cid, &text, "bot").map(|_| "bot".into())
+    Err(if last_err.is_empty() { "发送失败".into() } else { last_err })
+}
+
+#[tauri::command]
+fn set_send_identity(state: State<'_, AppState>, identity: String) -> Result<(), String> {
+    let identity = if identity == "bot" { "bot" } else { "user" }.to_string();
+    let mut cfg = load_config();
+    cfg.send_identity = identity.clone();
+    save_config(&cfg)?;
+    *lock(&state.send_identity) = identity;
+    Ok(())
 }
 
 #[tauri::command]
@@ -477,18 +815,29 @@ fn main() {
         .setup(move |app| {
             app.manage(AppState {
                 send_enabled: Mutex::new(cfg.send_enabled),
+                send_identity: Mutex::new(cfg.send_identity.clone()),
                 poll: Mutex::new(PollCfg {
                     group: String::new(),
                     interval_ms: 0,
                     dirty: false,
                 }),
                 pending_geom: Mutex::new(None),
+                event_child: Mutex::new(None),
             });
 
             // 恢复上次关闭时的窗口尺寸与位置，再显示，避免先大后小的跳变
             if let Some(w) = app.get_webview_window("main") {
-                if let Some(g) = init_geom {
-                    let _ = w.set_size(tauri::PhysicalSize::new(g.w.max(320), g.h.max(240)));
+                if let Some(g) = init_geom.filter(|g| g.w >= 200 && g.h >= 200 && g.x > -30000 && g.y > -30000) {
+                    // 上次的尺寸可能来自更大分辨率的屏幕，按当前显示器可用高度收敛
+                    let max_h = app
+                        .available_monitors()
+                        .ok()
+                        .and_then(|ms| ms.iter().map(|m| m.size().height).max())
+                        .unwrap_or(1080);
+                    let width = g.w.max(360);
+                    let extra = if cfg.send_enabled { COMPOSER_H } else { 0 };
+                    let height = (g.h + extra).max(300).min(max_h.saturating_sub(48));
+                    let _ = w.set_size(tauri::PhysicalSize::new(width, height));
                     if geom_visible(app.handle(), g) {
                         let _ = w.set_position(tauri::PhysicalPosition::new(g.x, g.y));
                     }
@@ -497,17 +846,34 @@ fn main() {
             }
 
             spawn_geom_saver(app.handle().clone());
-
             spawn_poller(app.handle().clone());
+            spawn_event_listener(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
             // 关闭时保存最终几何，避免节流跳过最后一次移动/缩放
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
                 if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
-                    let mut cfg = load_config();
-                    cfg.window = Some(Geom { x: pos.x, y: pos.y, w: size.width, h: size.height });
-                    let _ = save_config(&cfg);
+                    // 最小化时系统会报 -32000 / 0x0，不能存
+                    if size.width >= 200 && size.height >= 200 && pos.x > -30000 && pos.y > -30000 {
+                        let off = {
+                            let st = window.state::<AppState>();
+                            if *lock(&st.send_enabled) { COMPOSER_H } else { 0 }
+                        };
+                        let mut cfg = load_config();
+                        cfg.window = Some(Geom {
+                            x: pos.x,
+                            y: pos.y,
+                            w: size.width,
+                            h: size.height.saturating_sub(off).max(240),
+                        });
+                        let _ = save_config(&cfg);
+                    }
+                }
+                let st = window.state::<AppState>();
+                if let Some(mut c) = lock(&st.event_child).take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
                 }
                 return;
             }
@@ -519,6 +885,9 @@ fn main() {
             }
             let st = window.state::<AppState>();
             if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
+                if size.width < 200 || size.height < 200 || pos.x <= -30000 || pos.y <= -30000 {
+                    return;
+                }
                 *lock(&st.pending_geom) = Some((
                     Geom { x: pos.x, y: pos.y, w: size.width, h: size.height },
                     Instant::now(),
@@ -532,6 +901,7 @@ fn main() {
             get_avatar,
             get_config,
             set_send_enabled,
+            set_send_identity,
             send_message,
             watch_group,
             open_link

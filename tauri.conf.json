@@ -10,9 +10,9 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "飞书只读客户端",
+        "title": "飞书客户端",
         "width": 778,
-        "height": 973,
+        "height": 780,
         "minWidth": 420,
         "minHeight": 620,
         "visible": false

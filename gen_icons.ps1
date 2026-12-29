@@ -1,5 +1,5 @@
 Add-Type -AssemblyName System.Drawing
-$dir = "C:\toolx\FeishuTauri\icons"
+$dir = "D:\MyApps\FeishuTauri\icons"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $txt = [string][char]0x98DE
 foreach ($sz in 32,128) {

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>飞书只读客户端</title>
+<title>飞书客户端</title>
 <style>
  :root {
    --bg:#11111B; --panel:#181825; --panel2:#1E1E2E; --border:#313244; --border2:#45475A;
@@ -23,9 +23,14 @@
    color-scheme: light;
  }
  * { box-sizing:border-box; }
- body { margin:0; background:var(--bg); color:var(--text);
+ html, body { height:100%; }
+ body { margin:0; display:flex; flex-direction:column; overflow:hidden;
+        background:var(--bg); color:var(--text);
         font-family:"Microsoft YaHei UI","Noto Sans SC",sans-serif; }
- header { position:sticky; top:0; display:flex; flex-direction:column; gap:6px;
+ #list { flex:1 1 auto; min-height:0; overflow-y:auto; overflow-x:hidden;
+         scrollbar-width:none; }
+ #list::-webkit-scrollbar { width:0; height:0; }
+ header { flex:0 0 auto; position:relative; display:flex; flex-direction:column; gap:6px;
           padding:10px 14px; background:var(--panel); border-bottom:1px solid var(--border); z-index:9; }
  .top { display:flex; align-items:center; gap:8px; }
  #sel { flex:1; min-width:0; }
@@ -80,6 +85,9 @@
  #q:focus { border-color:var(--accent); }
  #onlyMe { padding:6px 10px; font-size:13px; }
  #onlyMe.on { background:var(--red); border-color:var(--red); color:#fff; font-weight:700; }
+ #atBadge { display:none; align-items:center; gap:4px; background:var(--red); color:#fff;
+   border:0; border-radius:14px; padding:4px 10px; font-size:12px; font-weight:700; cursor:pointer; }
+ #atBadge.on { display:inline-flex; }
  .ava { position:relative; width:26px; height:26px; border-radius:9px; overflow:hidden;
    background:var(--panel2) no-repeat center/26px 26px; cursor:default; user-select:none; }
  .ava img { position:absolute; inset:0; width:100%; height:100%; object-fit:cover;
@@ -111,7 +119,7 @@
    background:var(--panel); color:var(--muted2); font-size:13px; padding:6px 14px; border-radius:8px;
    white-space:nowrap; }
  #err { color:var(--red); padding:12px 0; }
- #composer { position:fixed; left:0; right:0; bottom:0; display:none; gap:10px;
+ #composer { position:static; flex:0 0 auto; display:none; gap:10px;
    padding:10px 14px; background:var(--panel); border-top:1px solid var(--border); }
  #composer.on { display:flex; }
  #input { flex:1; resize:none; height:44px; background:var(--bg); color:var(--text);
@@ -125,17 +133,17 @@
  #toast.show { opacity:1; }
  #toast.bad { color:var(--red); }
  #settings { position:fixed; inset:0; background:var(--overlay); display:none;
-   align-items:center; justify-content:center; z-index:120; }
+   align-items:flex-start; justify-content:center; z-index:120; }
  #settings.open { display:flex; }
  .card { width:min(400px, 94vw); background:var(--panel); border:1px solid var(--border2); border-radius:14px;
-   padding:18px 20px; box-shadow:0 20px 60px #0007; }
+   padding:18px 20px; box-shadow:0 20px 60px #0007; font-size:13px; }
  .card h2 { margin:0 0 14px; font-size:15px; }
  .row { display:flex; align-items:center; justify-content:space-between; gap:12px;
    padding:11px 0; border-top:1px solid var(--border); }
  .row:first-of-type { border-top:0; }
  .seg { display:flex; background:var(--seg); border:1px solid var(--border2); border-radius:8px;
    overflow:hidden; flex-wrap:wrap; }
- .seg button { border:0; border-radius:0; background:transparent; padding:6px 10px; font-size:12px; }
+ .seg button { border:0; border-radius:0; background:transparent; padding:6px 10px; font-size:13px; }
  .seg button.on { background:var(--accent); color:var(--panel); font-weight:700; }
  .switch { position:relative; width:44px; height:24px; display:inline-block; }
  .switch input { opacity:0; width:0; height:0; }
@@ -145,7 +153,10 @@
    background:var(--panel); border-radius:50%; transition:.2s; }
  .switch input:checked + span { background:var(--accent); }
  .switch input:checked + span::before { transform:translateX(20px); }
- .hint { color:var(--muted); font-size:12px; line-height:1.6; margin:12px 0 0; }
+ .hint { color:var(--muted); font-size:13px; line-height:1.7; margin:12px 0 0; }
+ /* 行内代码跟正文同字体同字号，只靠底色区分，避免中英文混排时字重字号跳变 */
+ .hint code { font-family:inherit; font-size:inherit; background:var(--panel2);
+   border:1px solid var(--border); border-radius:4px; padding:0 4px; color:var(--text); }
  .card .foot { display:flex; justify-content:flex-end; margin-top:14px; }
  /* 悬浮滚动条：不占布局宽度，悬停才显形 */
  html { scrollbar-width:none; }
@@ -166,6 +177,7 @@
     <select id="sel" onchange="switchGroup(this.value)" title="选择会话"></select>
     <input id="q" placeholder="筛选消息…" title="按人名或内容筛选">
     <button id="onlyMe" onclick="toggleOnlyMe()" title="只看 @我 的消息">@我</button>
+    <button id="atBadge" onclick="jumpAt()" title="有新会话 @ 了机器人">@ 0</button>
     <button id="settingsBtn" onclick="openSettings()" title="设置">⚙</button>
   </div>
   <div class="sub" id="meta">加载中…</div>
@@ -210,13 +222,20 @@
       </label>
     </div>
     <div class="row">
+      <span>发送身份</span>
+      <div class="seg">
+        <button data-ident="user" onclick="setIdentity('user')">本人</button>
+        <button data-ident="bot" onclick="setIdentity('bot')">机器人</button>
+      </div>
+    </div>
+    <div class="row">
       <span>允许发送消息</span>
       <label class="switch">
         <input type="checkbox" id="sendSwitch" onchange="toggleSend(this.checked)">
         <span></span>
       </label>
     </div>
-    <p class="hint">发送需要企业批准 <code>im:message.send_as_user</code>；未批准时会尝试以机器人身份发送，机器人需已在群里。</p>
+    <p class="hint">默认以本人身份发送；若没有 <code>im:message.send_as_user</code> 权限，会自动回退成机器人「段超's Feishu CLI」（需机器人已在群里）。被 @ 的消息通过长连接实时提醒。</p>
     <div class="foot"><button onclick="closeSettings()">关闭</button></div>
   </div>
 </div>
@@ -227,8 +246,13 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 let ME = '段超';
 let current = localStorage.getItem('feishu_group') || 'g26';
-let pollMs = +(localStorage.getItem('feishu_poll') || 1000);
-let sendEnabled = false;
+let pollMs = +(localStorage.getItem('feishu_poll') || 2000);
+let sendEnabled = true;
+let sendIdentity = 'user';
+let GROUPS_CACHE = [];
+const groupNames = new Map();
+const unreadByChat = new Map();
+let atFlashId = null;
 let msgCount = 0;
 let MENTION_POS = {}, MENTION_IDX = {};
 const ALL_IMGS = [], IMG_CACHE = new Map(), AVA_CACHE = new Map();
@@ -280,12 +304,36 @@ function switchGroup(g){
   localStorage.setItem('feishu_group', g);
   lastSig = '';
   lastPayload = null;
+  unreadByChat.delete(g);
+  renderOptions();
+  updateAtBadge();
   document.getElementById('list').innerHTML = '';
   document.getElementById('stats').innerHTML = '';
   const meta = document.getElementById('meta');
   meta.dataset.base = '';
   meta.textContent = '加载中…';
   invoke('watch_group', { group: g, intervalMs: pollMs });
+}
+function renderOptions(){
+  const sel = document.getElementById('sel');
+  sel.innerHTML = GROUPS_CACHE.map(g => {
+    const n = unreadByChat.get(g.key) || 0;
+    return '<option value="'+g.key+'">'+esc(g.name)+(n ? '  ·'+n : '')+'</option>';
+  }).join('');
+  sel.value = current;
+}
+function updateAtBadge(){
+  let total = 0;
+  unreadByChat.forEach(n => total += n);
+  const b = document.getElementById('atBadge');
+  b.textContent = '@ ' + total;
+  b.classList.toggle('on', total > 0);
+  document.title = (total > 0 ? '(@' + total + ') ' : '') + (lastPayload ? lastPayload.chat_name : '飞书客户端');
+}
+function jumpAt(){
+  const first = [...unreadByChat.keys()][0];
+  if(!first) return;
+  switchGroup(first);
 }
 function watchCurrent(){
   invoke('watch_group', { group: current, intervalMs: pollMs });
@@ -326,7 +374,7 @@ function initTheme(){
 /* ---------- 刷新间隔 ---------- */
 function markPollUI(){
   const btns = [...document.querySelectorAll('[data-poll]')];
-  if(!btns.some(b => +b.dataset.poll === pollMs)) pollMs = 1000;
+  if(!btns.some(b => +b.dataset.poll === pollMs)) pollMs = 2000;
   btns.forEach(b => b.classList.toggle('on', +b.dataset.poll === pollMs));
 }
 function setPoll(ms){
@@ -347,7 +395,14 @@ function openSettings(){
   document.getElementById('sendSwitch').checked = sendEnabled;
   syncFilterUI();
   markPollUI();
+  markIdentityUI();
   document.getElementById('settings').classList.add('open');
+  // 打开瞬间按「不含输入栏的可视区」算一次垂直位置并锁定，之后窗口增高也不会带着面板一起动
+  const card = document.querySelector('#settings .card');
+  const comp = document.getElementById('composer');
+  const compH = comp.classList.contains('on') ? comp.getBoundingClientRect().height : 0;
+  const area = window.innerHeight - compH;
+  card.style.marginTop = Math.max(24, Math.round((area - card.offsetHeight) / 2)) + 'px';
 }
 function closeSettings(){ document.getElementById('settings').classList.remove('open'); }
 document.getElementById('settings').addEventListener('click', e => {
@@ -375,7 +430,26 @@ async function toggleSend(enabled){
 async function initConfig(){
   const cfg = await invoke('get_config');
   sendEnabled = !!cfg.send_enabled;
+  sendIdentity = cfg.send_identity === 'bot' ? 'bot' : 'user';
   renderSendUI();
+  markIdentityUI();
+}
+function markIdentityUI(){
+  document.querySelectorAll('[data-ident]').forEach(b =>
+    b.classList.toggle('on', b.dataset.ident === sendIdentity));
+}
+async function setIdentity(id){
+  const prev = sendIdentity;
+  sendIdentity = id;
+  markIdentityUI();
+  try{
+    await invoke('set_send_identity', { identity: id });
+    toast(id === 'user' ? '发送身份：本人' : '发送身份：机器人');
+  }catch(e){
+    sendIdentity = prev;
+    markIdentityUI();
+    toast(String(e), false);
+  }
 }
 
 /* ---------- 列表渲染 ---------- */
@@ -416,7 +490,6 @@ function renderData(j){
   if(sig === lastSig) return;
   lastSig = sig;
   const list = document.getElementById('list');
-  document.title = j.chat_name;
   totalCount = j.messages.length;
 
   const shown = j.messages.filter(m => {
@@ -458,6 +531,7 @@ function renderData(j){
               thumbs + (keys.length>1 ? '<span class="cnt">'+keys.length+'</span>' : '') + '</div>';
     }
 
+    const isBot = (m.uid || '').startsWith('cli_');
     const nm = m.sender || '系统';
     const initial = nm.slice(0, 1);
     const hue = [...nm].reduce((a,c) => a + c.charCodeAt(0), 0) % 360;
@@ -476,12 +550,12 @@ function renderData(j){
                 '</div>';
 
     const cls = (m.kind === 'system' ? 'sys ' : '') +
-                (m.sender === ME ? 'me ' : '') +
+                (m.sender === ME || isBot ? 'me ' : '') +
                 (isMe ? 'has-me' : '') +
                 (keys.length ? ' has-img' : '');
-    return '<div class="msg '+cls+'" data-me="'+(isMe?1:0)+'">'+
+    return '<div class="msg '+cls+'" data-id="'+m.id+'" data-me="'+(isMe?1:0)+'">'+
            '<div class="t">'+esc(hhmm)+'</div>'+
-           '<div class="s"'+nameStyle+'>'+esc(nm)+'</div>'+
+           '<div class="s"'+nameStyle+' title="'+xesc(nm)+(isBot?'（机器人）':'')+'">'+esc(nm)+'</div>'+
            ava+
            '<div class="c">'+linkify(fmtAt(text))+'</div>'+stack+'</div>';
   };
@@ -518,7 +592,11 @@ function renderData(j){
     out.push(emitMsg(m, hhmm, i++));
   });
   flushSys();
+  // 列表容器内部滚动：重绘前记住位置，原本贴底就保持贴底
+  const keepTop = list.scrollTop;
+  const atBottom = keepTop + list.clientHeight >= list.scrollHeight - 8;
   list.innerHTML = out.join('');
+  if(!atFlashId) list.scrollTop = atBottom ? list.scrollHeight : keepTop;
 
   document.querySelectorAll('#list img[data-key]').forEach(async el => {
     try{ el.src = await imgSrc(el.dataset.mid, el.dataset.key); }catch(e){ el.remove(); }
@@ -545,6 +623,15 @@ function renderData(j){
   meta.dataset.base = metaBase();
   meta.textContent = meta.dataset.base + ' · ' +
     new Date().toLocaleTimeString('zh-CN', { hour12:false });
+  updateAtBadge();
+  if(atFlashId){
+    const row = document.querySelector('#list .msg[data-id="'+atFlashId+'"]');
+    if(row){
+      row.scrollIntoView({behavior:'smooth', block:'center'});
+      row.classList.remove('flash'); void row.offsetWidth; row.classList.add('flash');
+      atFlashId = null;
+    }
+  }
   sbUpdate();
 }
 
@@ -652,7 +739,8 @@ async function send(){
   try{
     const identity = await invoke('send_message', { group: current, text });
     input.value = '';
-    toast(identity === 'bot' ? '已发送（机器人身份）' : '已发送');
+    toast(identity === 'user' ? '已发送（本人身份）' : '已发送（机器人身份）');
+    watchCurrent();
   }catch(e){ toast(String(e), false); }
   finally{ b.disabled = false; b.textContent = '发送'; }
 }
@@ -660,17 +748,18 @@ async function send(){
 /* ---------- 悬浮滚动条 ---------- */
 const sb = document.getElementById('sb');
 const sbThumb = document.getElementById('sbThumb');
+const listEl = document.getElementById('list');
 const SB_THUMB_H = 64;   // thumb 固定长度，不随内容多少变化
 let sbDrag = null, sbHideTimer = 0;
 function sbMetrics(){
-  const doc = document.documentElement;
   const headBottom = document.querySelector('header').getBoundingClientRect().bottom;
-  const trackH = Math.max(0, window.innerHeight - headBottom);
-  const scrollable = doc.scrollHeight - doc.clientHeight;
+  const comp = document.getElementById('composer');
+  const compH = comp.classList.contains('on') ? comp.getBoundingClientRect().height : 0;
+  const trackH = Math.max(0, window.innerHeight - headBottom - compH);
+  const scrollable = listEl.scrollHeight - listEl.clientHeight;
   return { headBottom, trackH, scrollable };
 }
 function sbUpdate(){
-  const doc = document.documentElement;
   const { headBottom, trackH, scrollable } = sbMetrics();
   if(scrollable <= 2 || trackH < SB_THUMB_H + 8){
     sb.classList.remove('show');
@@ -679,7 +768,7 @@ function sbUpdate(){
   sb.style.top = Math.round(headBottom) + 'px';
   sbThumb.style.height = SB_THUMB_H + 'px';
   const maxTop = trackH - SB_THUMB_H;
-  const top = Math.round(Math.min(1, Math.max(0, doc.scrollTop / scrollable)) * maxTop);
+  const top = Math.round(Math.min(1, Math.max(0, listEl.scrollTop / scrollable)) * maxTop);
   sbThumb.style.top = top + 'px';
 }
 function sbShow(){
@@ -697,19 +786,18 @@ document.addEventListener('mousemove', e => {
   else sbHideSoon(500);
 });
 document.addEventListener('mouseleave', () => { if(!sbDrag) sbHideSoon(200); });
-window.addEventListener('scroll', () => { sbShow(); sbHideSoon(1200); }, { passive:true });
+listEl.addEventListener('scroll', () => { sbShow(); sbHideSoon(1200); }, { passive:true });
 window.addEventListener('resize', sbUpdate);
 sbThumb.addEventListener('mousedown', e => {
   e.preventDefault();
-  sbDrag = { y: e.clientY, scroll: document.documentElement.scrollTop };
+  sbDrag = { y: e.clientY, scroll: listEl.scrollTop };
   sbShow();
 });
 document.addEventListener('mousemove', e => {
   if(!sbDrag) return;
-  const doc = document.documentElement;
   const { trackH, scrollable } = sbMetrics();
   const maxTop = Math.max(1, trackH - SB_THUMB_H);
-  doc.scrollTop = sbDrag.scroll + (e.clientY - sbDrag.y) * (scrollable / maxTop);
+  listEl.scrollTop = sbDrag.scroll + (e.clientY - sbDrag.y) * (scrollable / maxTop);
   sbUpdate();
 });
 document.addEventListener('mouseup', () => {
@@ -723,12 +811,29 @@ document.addEventListener('mouseup', () => {
   syncFilterUI();
   try{
     const groups = await invoke('list_groups');
-    const sel = document.getElementById('sel');
-    sel.innerHTML = groups.map(g => '<option value="'+g.key+'">'+esc(g.name)+'</option>').join('');
+    GROUPS_CACHE = groups;
+    groups.forEach(g => groupNames.set(g.key, g.name));
     if(!groups.some(g => g.key === current)) current = groups[0].key;
-    sel.value = current;
+    renderOptions();
 
     await initConfig();
+
+    await listen('feishu-at', ev => {
+      const j = ev.payload || {};
+      if(j.self || !j.chat_id) return;
+      const name = groupNames.get(j.chat_id) || '其他会话';
+      const brief = (j.content || '').replace(/\s+/g, ' ').slice(0, 40);
+      if(j.chat_id === current){
+        atFlashId = j.message_id;
+        watchCurrent();
+        toast('新的 @：' + brief);
+      }else{
+        unreadByChat.set(j.chat_id, (unreadByChat.get(j.chat_id) || 0) + 1);
+        renderOptions();
+        updateAtBadge();
+        toast(name + ' 有人 @ 机器人：' + brief);
+      }
+    });
 
     await listen('feishu-messages', ev => {
       const j = ev.payload;
