@@ -124,4 +124,4 @@ rustup default stable-x86_64-pc-windows-gnu
 
 ## 与 Python 版的关系
 
-`D:\MyApps\FeishuCli`（Python + 浏览器）仍可独立运行；本工程是原生窗口版本，两者共用同一个 `lark-cli` 授权。
+`D:\MyApps\FeishuWeb`（Python + 浏览器）仍可独立运行；本工程是原生窗口版本，两者共用同一个 `lark-cli` 授权。
