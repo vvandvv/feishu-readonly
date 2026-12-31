@@ -132,9 +132,17 @@
    transition:opacity .2s; pointer-events:none; }
  #toast.show { opacity:1; }
  #toast.bad { color:var(--red); }
- #settings { position:fixed; inset:0; background:var(--overlay); display:none;
+ #settings, #auth { position:fixed; inset:0; background:var(--overlay); display:none;
    align-items:flex-start; justify-content:center; z-index:120; }
- #settings.open { display:flex; }
+ #settings { align-items:flex-start; }
+ #settings.open, #auth.open { display:flex; }
+ #auth { z-index:125; }
+ #auth .card { width:min(380px, 94vw); }
+ #authQrWrap { display:flex; justify-content:center; margin:14px 0 10px; }
+ #authQr { width:224px; height:224px; border-radius:10px; background:#fff; padding:8px; }
+ #authUrl { font-size:11px; line-height:1.5; color:var(--muted2); text-align:center;
+   word-break:break-all; }
+ #auth .row { justify-content:center; gap:10px; }
  .card { width:min(400px, 94vw); background:var(--panel); border:1px solid var(--border2); border-radius:14px;
    padding:18px 20px; box-shadow:0 20px 60px #0007; font-size:13px; }
  .card h2 { margin:0 0 14px; font-size:15px; }
@@ -229,6 +237,10 @@
       </div>
     </div>
     <div class="row">
+      <span>飞书账号授权</span>
+      <button onclick="startAuth(true)">重新扫码授权</button>
+    </div>
+    <div class="row">
       <span>允许发送消息</span>
       <label class="switch">
         <input type="checkbox" id="sendSwitch" onchange="toggleSend(this.checked)">
@@ -237,6 +249,22 @@
     </div>
     <p class="hint">默认以本人身份发送；若没有 <code>im:message.send_as_user</code> 权限，会自动回退成机器人「段超's Feishu CLI」（需机器人已在群里）。被 @ 的消息通过长连接实时提醒。</p>
     <div class="foot"><button onclick="closeSettings()">关闭</button></div>
+  </div>
+</div>
+<div id="auth">
+  <div class="card">
+    <h2>需要飞书授权</h2>
+    <p class="hint" id="authMsg">正在申请授权二维码…</p>
+    <div id="authQrWrap"><img id="authQr" alt="飞书授权二维码"></div>
+    <div id="authUrl"></div>
+    <div class="row">
+      <button onclick="copyAuthUrl()">复制链接</button>
+      <button id="authFinish" onclick="finishAuth()">我已扫码授权</button>
+    </div>
+    <div class="foot">
+      <button onclick="startAuth(true)">重新生成</button>
+      <button onclick="closeAuth()">稍后再说</button>
+    </div>
   </div>
 </div>
 <div id="toast"></div>
@@ -256,6 +284,8 @@ let atFlashId = null;
 let msgCount = 0;
 let MENTION_POS = {}, MENTION_IDX = {};
 const ALL_IMGS = [], IMG_CACHE = new Map(), AVA_CACHE = new Map();
+const AVA_SVG = new Map();
+let sbGeom = null;
 let vList = [], vIdx = -1, vToken = 0;
 
 function isLight(){ return document.body.dataset.theme === 'light'; }
@@ -361,6 +391,7 @@ function setTheme(t){
   localStorage.setItem('feishu_theme', t);
   document.querySelectorAll('[data-theme-btn]').forEach(b =>
     b.classList.toggle('on', b.dataset.themeBtn === t));
+  AVA_SVG.clear();
   lastSig = '';
   renderData(lastPayload);
 }
@@ -411,9 +442,78 @@ document.getElementById('settings').addEventListener('click', e => {
 document.addEventListener('keydown', e => {
   if(e.key === 'Escape' && document.getElementById('settings').classList.contains('open')) closeSettings();
 });
+/* ---------- 飞书账号授权 ---------- */
+const authState = { code:'', url:'', busy:false, lastCheck:0 };
+
+function authOpen(){ return document.getElementById('auth').classList.contains('open'); }
+
+async function checkAuth(force){
+  if(!force && Date.now() - authState.lastCheck < 30000) return null;
+  authState.lastCheck = Date.now();
+  try{ return await invoke('auth_status'); }catch(e){ return null; }
+}
+
+/* manual=true 表示用户主动点击，允许重新生成；否则已有二维码时不重复申请 */
+async function startAuth(manual){
+  if(authState.busy) return;
+  if(!manual && authState.code && authOpen()) return;
+  authState.busy = true;
+  const msg = document.getElementById('authMsg');
+  const img = document.getElementById('authQr');
+  document.getElementById('auth').classList.add('open');
+  msg.textContent = '正在申请授权二维码…';
+  img.style.display = 'none';
+  document.getElementById('authUrl').textContent = '';
+  authState.code = '';
+  try{
+    const j = await invoke('auth_start');
+    authState.code = j.device_code || '';
+    authState.url = j.url || '';
+    img.src = j.qr;
+    img.style.display = '';
+    document.getElementById('authUrl').textContent = authState.url;
+    const mins = Math.max(1, Math.round((j.expires_in || 600) / 60));
+    msg.textContent = '飞书用户身份不可用，同步已停止。用飞书扫码（或打开下方链接）授权，'
+      + '完成后点「我已扫码授权」。链接 ' + mins + ' 分钟内有效。';
+  }catch(e){
+    msg.textContent = '申请授权二维码失败：' + e;
+  }finally{
+    authState.busy = false;
+  }
+}
+
+function closeAuth(){ document.getElementById('auth').classList.remove('open'); }
+
+function copyAuthUrl(){
+  if(!authState.url) return;
+  navigator.clipboard.writeText(authState.url)
+    .then(() => toast('链接已复制'), () => toast('复制失败', false));
+}
+
+async function finishAuth(){
+  if(!authState.code){ startAuth(true); return; }
+  const btn = document.getElementById('authFinish');
+  btn.disabled = true;
+  document.getElementById('authMsg').textContent = '正在确认授权…';
+  try{
+    // 后端在后台线程里跑，结果通过 feishu-auth 事件回来
+    await invoke('auth_finish', { deviceCode: authState.code });
+  }catch(e){
+    document.getElementById('authMsg').textContent = '确认失败：' + e;
+    btn.disabled = false;
+  }
+}
+
+/* 启动时若用户身份不可用，直接把授权面板推到面前 */
+async function ensureAuth(){
+  const s = await checkAuth(true);
+  if(s && !s.user_ready) startAuth(false);
+}
+
 function renderSendUI(){
   document.getElementById('composer').classList.toggle('on', sendEnabled);
   document.getElementById('sendSwitch').checked = sendEnabled;
+  sbGeom = null;
 }
 async function toggleSend(enabled){
   sendEnabled = enabled;
@@ -525,28 +625,42 @@ function renderData(j){
     keys.forEach(k => ALL_IMGS.push({ mid: m.id, key: k, sender: m.sender || '系统', time: m.time }));
     let stack = '';
     if(keys.length){
-      const thumbs = keys.slice(0,3).map(k =>
-        '<img class="thumb" loading="lazy" data-mid="'+m.id+'" data-key="'+k+'" alt="">').join('');
+      const thumbs = keys.slice(0,3).map(k => {
+        const c = IMG_CACHE.get(m.id + ':' + k);
+        return '<img class="thumb" loading="lazy" data-mid="'+m.id+'" data-key="'+k+'"'+
+               (c ? ' src="'+c+'"' : '')+' alt="">';
+      }).join('');
       stack = '<div class="stack" onclick="openViewer(' + start + ')" title="点击查看大图">' +
               thumbs + (keys.length>1 ? '<span class="cnt">'+keys.length+'</span>' : '') + '</div>';
     }
 
     const isBot = (m.uid || '').startsWith('cli_');
     const nm = m.sender || '系统';
-    const initial = nm.slice(0, 1);
-    const hue = [...nm].reduce((a,c) => a + c.charCodeAt(0), 0) % 360;
-    const light = isLight();
-    const avaBg = 'hsl('+hue+','+(light?45:35)+'%,'+(light?58:32)+'%)';
-    const nameStyle = ' style="color:hsl('+hue+','+(light?60:65)+'%,'+(light?40:72)+'%)"';
     const xesc = s => (s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[c]));
-    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26">'+
-                '<rect width="26" height="26" rx="9" ry="9" fill="'+avaBg+'"/>'+
-                '<text x="13" y="13" text-anchor="middle" dominant-baseline="central" '+
-                'font-size="11" font-weight="700" '+
-                'fill="#FFFFFF" font-family="Microsoft YaHei UI,sans-serif">'+xesc(initial)+'</text></svg>';
-    const avaUri = encodeURIComponent(svg);
-    const ava = '<div class="ava" style="background-image:url(&quot;data:image/svg+xml;charset=utf-8,'+avaUri+'&quot;)">'+
-                (m.uid ? '<img loading="lazy" data-uid="'+m.uid+'" alt="">' : '')+
+    // 同一个人在多条消息里重复出现，头像底色/名字色只在首次计算
+    let meta = AVA_SVG.get(nm);
+    if(!meta){
+      const hue = [...nm].reduce((a,c) => a + c.charCodeAt(0), 0) % 360;
+      const light = isLight();
+      const avaBg = 'hsl('+hue+','+(light?45:35)+'%,'+(light?58:32)+'%)';
+      const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26">'+
+                  '<rect width="26" height="26" rx="9" ry="9" fill="'+avaBg+'"/>'+
+                  '<text x="13" y="13" text-anchor="middle" dominant-baseline="central" '+
+                  'font-size="11" font-weight="700" '+
+                  'fill="#FFFFFF" font-family="Microsoft YaHei UI,sans-serif">'+xesc(nm.slice(0, 1))+'</text></svg>';
+      meta = {
+        bg: encodeURIComponent(svg),
+        style: ' style="color:hsl('+hue+','+(light?60:65)+'%,'+(light?40:72)+'%)"'
+      };
+      AVA_SVG.set(nm, meta);
+    }
+    const nameStyle = meta.style;
+    // 已缓存的头像直接内联，避免每次重绘把同一张图重新赋给 src 触发重复解码
+    const avaUrl = m.uid ? AVA_CACHE.get(m.uid) : null;
+    const ava = '<div class="ava" style="background-image:url(&quot;data:image/svg+xml;charset=utf-8,'+meta.bg+'&quot;)">'+
+                ((m.uid && avaUrl !== null)
+                  ? '<img loading="lazy" data-uid="'+m.uid+'"'+(avaUrl ? ' src="'+avaUrl+'"' : '')+' alt="">'
+                  : '')+
                 '</div>';
 
     const cls = (m.kind === 'system' ? 'sys ' : '') +
@@ -598,13 +712,7 @@ function renderData(j){
   list.innerHTML = out.join('');
   if(!atFlashId) list.scrollTop = atBottom ? list.scrollHeight : keepTop;
 
-  document.querySelectorAll('#list img[data-key]').forEach(async el => {
-    try{ el.src = await imgSrc(el.dataset.mid, el.dataset.key); }catch(e){ el.remove(); }
-  });
-  document.querySelectorAll('#list .ava img[data-uid]').forEach(async el => {
-    const u = await avatarSrc(el.dataset.uid);
-    if(u) el.src = u; else el.remove();
-  });
+  observeMedia();
 
   MENTION_POS = mentionPos;
   MENTION_IDX = {};
@@ -750,14 +858,17 @@ const sb = document.getElementById('sb');
 const sbThumb = document.getElementById('sbThumb');
 const listEl = document.getElementById('list');
 const SB_THUMB_H = 64;   // thumb 固定长度，不随内容多少变化
-let sbDrag = null, sbHideTimer = 0;
+let sbDrag = null, sbHideTimer = 0, sbRaf = 0;
+// 头部/输入栏高度只在窗口尺寸或输入栏开关时变，缓存住避免每次 mousemove 都强制布局
 function sbMetrics(){
-  const headBottom = document.querySelector('header').getBoundingClientRect().bottom;
-  const comp = document.getElementById('composer');
-  const compH = comp.classList.contains('on') ? comp.getBoundingClientRect().height : 0;
-  const trackH = Math.max(0, window.innerHeight - headBottom - compH);
+  if(!sbGeom){
+    const headBottom = document.querySelector('header').getBoundingClientRect().bottom;
+    const comp = document.getElementById('composer');
+    const compH = comp.classList.contains('on') ? comp.getBoundingClientRect().height : 0;
+    sbGeom = { headBottom, trackH: Math.max(0, window.innerHeight - headBottom - compH) };
+  }
   const scrollable = listEl.scrollHeight - listEl.clientHeight;
-  return { headBottom, trackH, scrollable };
+  return { headBottom: sbGeom.headBottom, trackH: sbGeom.trackH, scrollable };
 }
 function sbUpdate(){
   const { headBottom, trackH, scrollable } = sbMetrics();
@@ -771,8 +882,13 @@ function sbUpdate(){
   const top = Math.round(Math.min(1, Math.max(0, listEl.scrollTop / scrollable)) * maxTop);
   sbThumb.style.top = top + 'px';
 }
+// 鼠标/滚动事件频率远高于帧率，合并到每帧一次，避免逐事件触发布局计算
+function sbSchedule(){
+  if(sbRaf) return;
+  sbRaf = requestAnimationFrame(() => { sbRaf = 0; sbUpdate(); });
+}
 function sbShow(){
-  sbUpdate();
+  sbSchedule();
   sb.classList.add('show');
   clearTimeout(sbHideTimer);
 }
@@ -783,11 +899,11 @@ function sbHideSoon(ms){
 document.addEventListener('mousemove', e => {
   if(sbDrag) return;
   if(e.clientX >= window.innerWidth - 26) sbShow();
-  else sbHideSoon(500);
+  else if(sb.classList.contains('show')) sbHideSoon(500);
 });
 document.addEventListener('mouseleave', () => { if(!sbDrag) sbHideSoon(200); });
 listEl.addEventListener('scroll', () => { sbShow(); sbHideSoon(1200); }, { passive:true });
-window.addEventListener('resize', sbUpdate);
+window.addEventListener('resize', () => { sbGeom = null; sbSchedule(); });
 sbThumb.addEventListener('mousedown', e => {
   e.preventDefault();
   sbDrag = { y: e.clientY, scroll: listEl.scrollTop };
@@ -798,11 +914,35 @@ document.addEventListener('mousemove', e => {
   const { trackH, scrollable } = sbMetrics();
   const maxTop = Math.max(1, trackH - SB_THUMB_H);
   listEl.scrollTop = sbDrag.scroll + (e.clientY - sbDrag.y) * (scrollable / maxTop);
-  sbUpdate();
+  sbSchedule();
 });
 document.addEventListener('mouseup', () => {
   if(sbDrag){ sbDrag = null; sbHideSoon(1200); }
 });
+
+/* ---------- 媒体懒加载：只请求视口附近（含 400px 预取）的图片与头像 ---------- */
+const mediaObs = new IntersectionObserver(entries => {
+  entries.forEach(en => {
+    if(!en.isIntersecting) return;
+    const el = en.target;
+    mediaObs.unobserve(el);
+    if(el.dataset.key) loadThumb(el);
+    else if(el.dataset.uid) loadAva(el);
+  });
+}, { root: listEl, rootMargin: '400px 0px' });
+async function loadThumb(el){
+  try{ el.src = await imgSrc(el.dataset.mid, el.dataset.key); }
+  catch(e){ el.style.display = 'none'; }
+}
+async function loadAva(el){
+  const u = await avatarSrc(el.dataset.uid);
+  if(u) el.src = u; else el.remove();
+}
+function observeMedia(){
+  mediaObs.disconnect();
+  document.querySelectorAll('#list img[data-key]:not([src]), #list .ava img[data-uid]:not([src])')
+    .forEach(el => mediaObs.observe(el));
+}
 
 /* ---------- 启动 ---------- */
 (async function(){
@@ -849,10 +989,31 @@ document.addEventListener('mouseup', () => {
       meta.textContent = '同步失败：' + j.error;
       if(!document.getElementById('list').children.length)
         document.getElementById('list').innerHTML = '<div id="err">' + esc(j.error) + '</div>';
+      // 身份类错误直接把授权面板推出来，不用等用户去翻日志
+      if(/access denied|no user authority|41050|auth|token|identity/i.test(j.error || '')){
+        checkAuth().then(s => { if(s && !s.user_ready) startAuth(false); });
+      }
+    });
+
+    await listen('feishu-auth', ev => {
+      const j = ev.payload || {};
+      if(j.ok){
+        closeAuth();
+        authState.code = '';
+        authState.url = '';
+        document.getElementById('authFinish').disabled = false;
+        toast('授权成功' + (j.user_name ? '：' + j.user_name : ''));
+        watchCurrent();
+      }else{
+        document.getElementById('authMsg').textContent =
+          '授权未完成：' + (j.error || '请重新扫码') + '（可点「重新生成」换新二维码）';
+        document.getElementById('authFinish').disabled = false;
+      }
     });
 
     watchCurrent();
     setInterval(tickClock, 1000);
+    ensureAuth();
   }catch(e){
     document.getElementById('list').innerHTML = '<div id="err">初始化失败：'+esc(String(e))+'</div>';
   }

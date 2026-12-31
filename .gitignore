@@ -1,4 +1,8 @@
 /target
+
+# 发布的运行时目录（在仓库外 C:\Toolx\FeishuTauriApp，此规则保留以防误提交）
+/FeishuTauriApp/
+
 /screenshot.png
 /startup.log
 /click.ps1

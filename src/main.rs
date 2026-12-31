@@ -224,6 +224,8 @@ fn open_db() -> Result<rusqlite::Connection, String> {
     let c = rusqlite::Connection::open(db_path()?).map_err(|e| e.to_string())?;
     c.execute_batch(
         "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA busy_timeout=3000;
          CREATE TABLE IF NOT EXISTS msg(
              chat_id TEXT NOT NULL,
              id      TEXT NOT NULL,
@@ -241,11 +243,13 @@ fn open_db() -> Result<rusqlite::Connection, String> {
     Ok(c)
 }
 
-fn store_msgs(conn: &rusqlite::Connection, chat_id: &str, msgs: &[Msg]) -> Result<(), String> {
+/// 返回实际新增/变更的行数：0 表示库里已经是这份数据，调用方据此跳过重绘
+fn store_msgs(conn: &rusqlite::Connection, chat_id: &str, msgs: &[Msg]) -> Result<usize, String> {
     if msgs.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let mut changed = 0usize;
     {
         let mut st = tx
             .prepare(
@@ -253,17 +257,24 @@ fn store_msgs(conn: &rusqlite::Connection, chat_id: &str, msgs: &[Msg]) -> Resul
                  VALUES(?1,?2,?3,?4,?5,?6,?7)
                  ON CONFLICT(chat_id,id) DO UPDATE SET
                    ts=excluded.ts, sender=excluded.sender, uid=excluded.uid,
-                   kind=excluded.kind, content=excluded.content",
+                   kind=excluded.kind, content=excluded.content
+                 WHERE msg.ts IS NOT excluded.ts
+                    OR msg.sender IS NOT excluded.sender
+                    OR msg.uid IS NOT excluded.uid
+                    OR msg.kind IS NOT excluded.kind
+                    OR msg.content IS NOT excluded.content",
             )
             .map_err(|e| e.to_string())?;
         for m in msgs {
-            st.execute(rusqlite::params![
-                chat_id, m.id, m.time, m.sender, m.uid, m.kind, m.content
-            ])
-            .map_err(|e| e.to_string())?;
+            changed += st
+                .execute(rusqlite::params![
+                    chat_id, m.id, m.time, m.sender, m.uid, m.kind, m.content
+                ])
+                .map_err(|e| e.to_string())?;
         }
     }
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(changed)
 }
 
 fn load_msgs(conn: &rusqlite::Connection, chat_id: &str, limit: i64) -> Vec<Msg> {
@@ -294,20 +305,35 @@ fn load_msgs(conn: &rusqlite::Connection, chat_id: &str, limit: i64) -> Vec<Msg>
     out
 }
 
-fn cursor_get(conn: &rusqlite::Connection, chat_id: &str) -> Option<String> {
+fn kv_get(conn: &rusqlite::Connection, key: &str) -> Option<String> {
     conn.query_row(
         "SELECT v FROM kv WHERE k=?1",
-        rusqlite::params![format!("cur:{chat_id}")],
+        rusqlite::params![key],
         |r| r.get::<_, String>(0),
     )
     .ok()
 }
 
-fn cursor_set(conn: &rusqlite::Connection, chat_id: &str, iso: &str) {
+fn kv_set(conn: &rusqlite::Connection, key: &str, val: &str) {
     let _ = conn.execute(
         "INSERT INTO kv(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-        rusqlite::params![format!("cur:{chat_id}"), iso],
+        rusqlite::params![key, val],
     );
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn cursor_get(conn: &rusqlite::Connection, chat_id: &str) -> Option<String> {
+    kv_get(conn, &format!("cur:{chat_id}"))
+}
+
+fn cursor_set(conn: &rusqlite::Connection, chat_id: &str, iso: &str) {
+    kv_set(conn, &format!("cur:{chat_id}"), iso);
 }
 
 /// "2026-12-22 14:43" -> "2026-12-22T14:43:00+08:00"
@@ -393,22 +419,11 @@ fn fetch_messages(group: &str, cursor: Option<&str>) -> Result<(String, String, 
 #[tauri::command]
 fn get_messages(group: String) -> Result<Value, String> {
     let (cid, name, msgs) = fetch_messages(&group, None)?;
-    let _ = open_db().and_then(|c| store_msgs(&c, &cid, &msgs));
+    let _ = open_db().and_then(|c| store_msgs(&c, &cid, &msgs).map(|_| ()));
     Ok(json!({ "chat_name": name, "messages": msgs }))
 }
 
 /* ---------------- 后台同步线程 ---------------- */
-
-fn signature(msgs: &[Msg]) -> String {
-    let mut s = String::new();
-    for m in msgs {
-        s.push_str(&m.id);
-        s.push(':');
-        s.push_str(&m.content);
-        s.push('|');
-    }
-    s
-}
 
 /// 取锁：任一线程 panic 导致锁中毒时也能恢复，避免整个程序连锁崩溃
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -477,6 +492,9 @@ fn error_text(e: &str) -> String {
         "机器人不在该会话，先把「段超's Feishu CLI」拉进群".to_string()
     } else if e.contains("230027") {
         "机器人无权读取该会话历史（应用侧权限限制）".to_string()
+    } else if e.contains("access denied") || e.contains("no user authority") || e.contains("41050")
+    {
+        "飞书账号授权失效或权限不足，重新扫码授权后自动恢复".to_string()
     } else {
         e.to_string()
     }
@@ -485,8 +503,8 @@ fn error_text(e: &str) -> String {
 fn spawn_poller(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let mut last_group = String::new();
-        let mut last_sig = String::new();
         let mut last_err = String::new();
+        let mut conn: Option<rusqlite::Connection> = None;
         loop {
             let (group, interval) = poll_snapshot(&app);
             if group.is_empty() || interval == 0 {
@@ -503,59 +521,73 @@ fn spawn_poller(app: tauri::AppHandle) {
                 continue;
             }
             let started = Instant::now();
-            let conn = match open_db() {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = app.emit("feishu-error", json!({ "group": group, "error": e }));
-                    std::thread::sleep(Duration::from_secs(3));
-                    continue;
+            // 连接复用：每轮重开连接会重复执行建表/PRAGMA，只有出错才重开
+            if conn.is_none() {
+                match open_db() {
+                    Ok(c) => conn = Some(c),
+                    Err(e) => {
+                        let _ = app.emit("feishu-error", json!({ "group": group, "error": e }));
+                        std::thread::sleep(Duration::from_secs(3));
+                        continue;
+                    }
                 }
-            };
-            match resolve(&group) {
-                None => {
-                    last_err = format!("未知会话：{group}");
-                }
-                Some((cid, _)) => {
-                    // 首轮无游标时拉最近 50 条，之后按游标只取增量
-                    let cursor = cursor_get(&conn, &cid);
-                    match fetch_messages(&group, cursor.as_deref()) {
-                        Ok((cid, name, fetched)) => {
-                            last_err.clear();
-                            if let Err(e) = store_msgs(&conn, &cid, &fetched) {
-                                let _ = app.emit("feishu-error", json!({ "group": group, "error": e }));
-                            }
-                            if let Some(newest) = fetched.iter().map(|m| m.time.as_str()).max() {
-                                if let Some(iso) = to_iso(newest) {
-                                    cursor_set(&conn, &cid, &iso);
+            }
+            let mut drop_conn = false;
+            {
+                let db = conn.as_ref().expect("conn 刚刚初始化");
+                match resolve(&group) {
+                    None => {
+                        last_err = format!("未知会话：{group}");
+                    }
+                    Some((cid, _)) => {
+                        // 首轮无游标时拉最近 50 条，之后按游标只取增量
+                        let cursor = cursor_get(db, &cid);
+                        match fetch_messages(&group, cursor.as_deref()) {
+                            Ok((cid, name, fetched)) => {
+                                last_err.clear();
+                                match store_msgs(db, &cid, &fetched) {
+                                    Ok(changed) => {
+                                        if let Some(newest) = fetched.iter().map(|m| m.time.as_str()).max() {
+                                            if let Some(iso) = to_iso(newest) {
+                                                cursor_set(db, &cid, &iso);
+                                            }
+                                        }
+                                        // 拉取期间又切了群，则丢弃
+                                        if poll_snapshot(&app).0 != group {
+                                            continue;
+                                        }
+                                        // 库里没有实际变化就不读库、不序列化、不重绘
+                                        if changed > 0 || group != last_group {
+                                            last_group = group.clone();
+                                            let all = load_msgs(db, &cid, 200);
+                                            let _ = app.emit(
+                                                "feishu-messages",
+                                                json!({ "group": group, "chat_id": cid, "chat_name": name, "messages": all }),
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        drop_conn = true;
+                                        let _ = app.emit("feishu-error", json!({ "group": group, "error": e }));
+                                    }
                                 }
                             }
-                            // 拉取期间又切了群，则丢弃
-                            if poll_snapshot(&app).0 != group {
-                                continue;
-                            }
-                            let all = load_msgs(&conn, &cid, 200);
-                            let sig = signature(&all);
-                            if group != last_group || sig != last_sig {
-                                last_group = group.clone();
-                                last_sig = sig;
-                                let _ = app.emit(
-                                    "feishu-messages",
-                                    json!({ "group": group, "chat_id": cid, "chat_name": name, "messages": all }),
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            if poll_snapshot(&app).0 != group {
-                                continue;
-                            }
-                            let e = error_text(&e);
-                            if e != last_err {
-                                last_err = e.clone();
-                                let _ = app.emit("feishu-error", json!({ "group": group, "error": e }));
+                            Err(e) => {
+                                if poll_snapshot(&app).0 != group {
+                                    continue;
+                                }
+                                let e = error_text(&e);
+                                if e != last_err {
+                                    last_err = e.clone();
+                                    let _ = app.emit("feishu-error", json!({ "group": group, "error": e }));
+                                }
                             }
                         }
                     }
                 }
+            }
+            if drop_conn {
+                conn = None;
             }
             // 补足节奏，避免 fetch 耗时叠加到间隔上
             let spent = started.elapsed().as_millis() as u64;
@@ -571,7 +603,10 @@ fn spawn_event_listener(app: tauri::AppHandle) {
     std::thread::spawn(move || loop {
         let mut cmd = Command::new(LARK);
         cmd.args(["event", "consume", "im.message.receive_v1", "--as", "bot", "--quiet"])
-            .stdin(Stdio::null())
+            // 不能用 Stdio::null()：lark-cli 的无限消费模式在 stdin 到达 EOF 时会主动退出，
+            // null 设备等于立刻 EOF，会导致子进程每秒退出、外层每 5 秒重连一次（实测每分钟 ~10 次进程创建，
+            // 且 @ 事件大部分时间收不到）。用管道并在整个消费周期内持有写端。
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         #[cfg(windows)]
@@ -584,6 +619,8 @@ fn spawn_event_listener(app: tauri::AppHandle) {
                 continue;
             }
         };
+        // 持有 stdin 写端不写入也不关闭，防止子进程读到 EOF
+        let _stdin_guard = child.stdin.take();
         let stdout = match child.stdout.take() {
             Some(s) => s,
             None => {
@@ -699,19 +736,69 @@ fn get_avatar(uid: String) -> Result<Option<String>, String> {
     if !uid.starts_with("ou_") {
         return Ok(None);
     }
-    let v = match run_lark(&["contact", "+get-user", "--user-id", &uid, "--json"]) {
-        Ok(v) => v,
-        Err(_) => return Ok(None),
-    };
-    let av = &v["data"]["user"]["avatar"];
-    for k in ["avatar_240", "avatar_72", "avatar_origin"] {
-        if let Some(u) = av[k].as_str() {
-            if !u.is_empty() {
-                return Ok(Some(u.to_string()));
+    // 头像 URL 长期有效，落库缓存：避免每次启动都为每个发言人 spawn 一次 lark-cli
+    let conn = open_db().ok();
+
+    // 两种「注定拿不到头像」的状态都要熔断，否则每个发言人每天都会白跑一次进程：
+    //   missing     —— 未授权 contact:user.basic_profile:readonly，缓存 24h（授权后自然会重试）
+    //   unsupported —— 已授权但当前 lark-cli 的封装不返回 avatar 字段，缓存 30 天
+    if let Some(c) = &conn {
+        if let Some(v) = kv_get(c, "ava:scope") {
+            if let Some((st, ts)) = v.split_once('|') {
+                let age = ts.parse::<i64>().map(|t| now_secs() - t).unwrap_or(i64::MAX);
+                let blocked = (st == "missing" && age < 86400)
+                    || (st == "unsupported" && age < 30 * 86400);
+                if blocked {
+                    return Ok(None);
+                }
             }
         }
     }
-    Ok(None)
+
+    let key = format!("ava:{uid}");
+    if let Some(c) = &conn {
+        if let Some(v) = kv_get(c, &key) {
+            if let Some((ts, url)) = v.split_once('|') {
+                // 真实 URL 缓存 7 天；确认无头像只缓存 1 天（用户可能更换头像）
+                let ttl = if url == "none" { 86400 } else { 7 * 86400 };
+                let fresh = ts.parse::<i64>().map(|t| now_secs() - t < ttl).unwrap_or(false);
+                if fresh {
+                    return Ok(if url.is_empty() || url == "none" { None } else { Some(url.to_string()) });
+                }
+            }
+        }
+    }
+    let v = match run_lark(&["contact", "+get-user", "--user-id", &uid, "--json"]) {
+        Ok(v) => v,
+        Err(e) => {
+            if e.contains("missing_scope") || e.contains("missing required scope") {
+                if let Some(c) = &conn {
+                    kv_set(c, "ava:scope", &format!("missing|{}", now_secs()));
+                    kv_set(c, &key, &format!("{}|none", now_secs()));
+                }
+            }
+            return Ok(None);
+        }
+    };
+    let av = &v["data"]["user"]["avatar"];
+    let mut found: Option<String> = None;
+    for k in ["avatar_240", "avatar_72", "avatar_origin"] {
+        if let Some(u) = av[k].as_str() {
+            if !u.is_empty() {
+                found = Some(u.to_string());
+                break;
+            }
+        }
+    }
+    if let Some(c) = &conn {
+        // 整个 avatar 对象缺失 = 当前 lark-cli 封装没请求头像字段，不是「这个人没头像」，
+        // 记为 unsupported 长缓存；只有确实返回了 avatar 结构但没有 URL 才按「无头像」缓存 1 天
+        let state = if found.is_none() && av.is_null() { "unsupported" } else { "ok" };
+        kv_set(c, "ava:scope", &format!("{state}|{}", now_secs()));
+        let stored = found.clone().unwrap_or_else(|| "none".to_string());
+        kv_set(c, &key, &format!("{}|{}", now_secs(), stored));
+    }
+    Ok(found)
 }
 
 #[tauri::command]
@@ -806,6 +893,86 @@ fn open_link(href: String) -> Result<(), String> {
     cmd.creation_flags(NO_WINDOW);
     cmd.spawn().map_err(|e| format!("打开失败: {e}"))?;
     Ok(())
+}
+
+/* ---------------- 飞书账号授权 ---------------- */
+
+/// auth 系列子命令的输出没有统一的 ok 信封，这里只解析 JSON，不判 ok
+fn run_lark_raw(dir: Option<&Path>, args: &[&str]) -> Result<Value, String> {
+    let mut cmd = Command::new(LARK);
+    cmd.args(args);
+    if let Some(d) = dir {
+        cmd.current_dir(d);
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(NO_WINDOW);
+    let out = cmd.output().map_err(|e| format!("启动 lark-cli 失败: {e}"))?;
+    let text = if !out.stdout.is_empty() {
+        String::from_utf8_lossy(&out.stdout).to_string()
+    } else {
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+    serde_json::from_str(text.trim())
+        .map_err(|e| format!("解析输出失败: {e}; 原始: {}", text.chars().take(200).collect::<String>()))
+}
+
+#[tauri::command]
+fn auth_status() -> Result<Value, String> {
+    let v = run_lark_raw(None, &["auth", "status", "--json"])?;
+    let user = &v["identities"]["user"];
+    Ok(json!({
+        "user_ready": user["status"].as_str() == Some("ready"),
+        "user_name": user["userName"].as_str().unwrap_or(""),
+        "identity": v["identity"].as_str().unwrap_or(""),
+    }))
+}
+
+/// 发起设备码授权，返回二维码（data URI）与链接，供界面直接显示
+#[tauri::command]
+fn auth_start() -> Result<Value, String> {
+    let v = run_lark_raw(
+        None,
+        &["auth", "login", "--no-wait", "--json", "--domain", "im,contact"],
+    )?;
+    let url = v["verification_url"].as_str().ok_or("没有拿到授权链接")?.to_string();
+    let device_code = v["device_code"].as_str().unwrap_or("").to_string();
+    let expires_in = v["expires_in"].as_i64().unwrap_or(600);
+
+    // lark-cli 只允许把二维码写到 cwd 内的相对路径，所以切到缓存目录
+    let dir = cache_dir()?;
+    let name = "auth_qr.png";
+    let _ = fs::remove_file(dir.join(name));
+    run_lark_raw(Some(&dir), &["auth", "qrcode", &url, "--output", name, "--size", "360"])?;
+    let bytes = fs::read(dir.join(name)).map_err(|e| format!("读取二维码失败: {e}"))?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+
+    Ok(json!({
+        "url": url,
+        "device_code": device_code,
+        "expires_in": expires_in,
+        "qr": format!("data:image/png;base64,{b64}"),
+    }))
+}
+
+/// 完成登录：CLI 会阻塞轮询到用户授权或超时，所以放后台线程，结果用事件回传
+#[tauri::command]
+fn auth_finish(app: tauri::AppHandle, device_code: String) {
+    std::thread::spawn(move || {
+        let res = run_lark_raw(None, &["auth", "login", "--device-code", &device_code, "--json"]);
+        let payload = match res {
+            Ok(v) if v["event"].as_str() == Some("authorization_complete") => {
+                // 令牌已进钥匙串，立刻重同步，不用等下一轮
+                {
+                    let st = app.state::<AppState>();
+                    lock(&st.poll).dirty = true;
+                }
+                json!({ "ok": true, "user_name": v["user_name"].as_str().unwrap_or("") })
+            }
+            Ok(_) => json!({ "ok": false, "error": "授权未完成或设备码已过期" }),
+            Err(e) => json!({ "ok": false, "error": e }),
+        };
+        let _ = app.emit("feishu-auth", payload);
+    });
 }
 
 fn main() {
@@ -904,7 +1071,10 @@ fn main() {
             set_send_identity,
             send_message,
             watch_group,
-            open_link
+            open_link,
+            auth_status,
+            auth_start,
+            auth_finish
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
